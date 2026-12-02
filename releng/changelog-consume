@@ -3,24 +3,29 @@
 
 Usage: releng/changelog-consume [TAG...]
 
-A snippet in docs/changes/ is "consumed" once a non-RC release tag contains
-an identical copy of it: that release's CHANGELOG.md section was built from
-it, so it must not show up in the next release's notes. This deletes (with
-`git rm`) every such snippet from the working tree, and leaves everything
-else alone, including snippets that landed after the release was cut.
+A snippet in docs/changes/ is "consumed" once a non-RC release tag
+contains an identical copy of it: that release's CHANGELOG.md section was
+built from it, so it must not show up in the next release's notes. This
+deletes (with `git rm`) every such snippet from the working tree, and
+leaves everything else alone, including snippets that landed after the
+release was cut.
 
-A snippet that was released but has been modified since is ambiguous (a typo
-fix to a released entry, or a new entry reusing the name?), so it is an
-error: it is reported and the script exits non-zero. Rename or delete it.
+A snippet that was released but has been modified since is ambiguous (a
+typo fix to a released entry, or a new entry reusing the name?), so it is
+an error: it is reported and the script exits non-zero. Rename or delete
+it.
 
-With no arguments, every non-RC `v*` tag is considered. Run it on the release
-branch right after tagging a GA or patch release, and again on `main` (when
-bringing the release's CHANGELOG.md commit back there). It is idempotent, so
-it also works as a check: if it leaves the tree dirty, there were stale
-snippets.
+With no arguments, every non-RC `v*` tag whose release notes are
+incorporated into this branch's CHANGELOG.md (a `## [X.Y.Z]` heading) is
+considered; tags from other release branches are ignored, so their
+pending snippets survive. Run it on the release branch right after
+tagging a GA or patch release, and again on `main` (when bringing the
+release's CHANGELOG.md commit back there). It is idempotent, so it also
+works as a check: if it leaves the tree dirty, there were stale snippets.
 
-Snippets are only ever consumed by this script, never by releng/changelog-update,
-so that the changelog can be rebuilt repeatedly while a release is prepared.
+Snippets are only ever consumed by this script, never by
+releng/changelog-update, so that the changelog can be rebuilt repeatedly
+while a release is prepared.
 """
 
 import os
@@ -38,9 +43,19 @@ def git(*args: str, check: bool = True) -> bytes:
 
 
 def release_tags() -> list[str]:
-    """All non-RC release tags (vX.Y.Z)."""
+    """Non-RC release tags (vX.Y.Z) whose notes are in this branch's CHANGELOG.md."""
     tags = git("tag", "--list", "v*").decode().split()
-    return [t for t in tags if RELEASE_TAG_RE.match(t)]
+    try:
+        with open("CHANGELOG.md", encoding="utf-8") as f:
+            changelog = f.read()
+    except FileNotFoundError:
+        return []
+    return [
+        t
+        for t in tags
+        if RELEASE_TAG_RE.match(t)
+        and re.search(rf"^## \[{re.escape(t[1:])}\]", changelog, re.M)
+    ]
 
 
 def snippets_in(tag: str) -> list[str]:

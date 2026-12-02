@@ -226,7 +226,8 @@ def test_real_towncrier_failure_restores_changelog(project):
 
 
 def _git(*args):
-    subprocess.run(
+    # Isolate from the developer's global git config (hooks, signing, templates).
+    result = subprocess.run(
         [
             "git",
             "-c",
@@ -237,11 +238,15 @@ def _git(*args):
             "tag.gpgsign=false",
             "-c",
             "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
             *args,
         ],
-        check=True,
         capture_output=True,
+        text=True,
     )
+    if result.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed:\n{result.stdout}{result.stderr}")
 
 
 @pytest.fixture
@@ -275,6 +280,9 @@ def test_consume_removes_only_snippets_released_by_non_rc_tags(repo):
     )
     _git("tag", "v4.3.0-rc.1")  # RCs don't consume.
     _commit(repo, {"3.fix.md": "three"})
+    (repo / "CHANGELOG.md").write_text("## [4.3.0] 1 January 2027\n")
+    _git("add", "-A")
+    _git("commit", "-q", "-m", "notes")
     _git("tag", "v4.3.0")
     _commit(repo, {"4.fix.md": "four"})  # landed after the release was cut
 
@@ -298,6 +306,17 @@ def test_consume_removes_only_snippets_released_by_non_rc_tags(repo):
         ).stdout
         == ""
     )
+
+
+def test_release_tags_ignores_tags_not_in_this_branchs_changelog(repo):
+    _commit(repo, {"1.fix.md": "one"})
+    (repo / "CHANGELOG.md").write_text("## [4.2.1] 1 January 2027\n")
+    _git("add", "-A")
+    _git("commit", "-q", "-m", "notes")
+    _git("tag", "v4.2.1")
+    _git("tag", "v4.3.1")  # another branch's release; not in this CHANGELOG.md
+
+    assert changelog_consume.release_tags() == ["v4.2.1"]
 
 
 def test_consume_reports_modified_snippets_as_an_error(repo, capsys, monkeypatch):
