@@ -1,271 +1,256 @@
 # Plan: Porting Emissary's Python Code to Go
 
-**Goal:** functional equivalence. Every Python program shipped in or used to build/test Emissary is replaced by Go. Architecture and module layout are free to change; observable behavior (Envoy config, diagnostics, endpoints, CLI, metrics, logs that tests assert on) is not.
+**Goal:** functional equivalence. Every Python program that the active CI pipeline builds, runs or depends on is replaced by Go. Architecture and module layout are free to change; observable behavior (Envoy config, diagnostics endpoints, CLI, metrics, and the logs/messages that tests assert on) is not.
 
-**Non-goals:** changing the CRDs, the Envoy version, or user-visible behavior. Any intentional behavior change must be recorded in a "known differences" list and approved separately.
+**Scope rule (revision 2):** only code and tests that **active GitHub workflows actually use** are ported or verified against. Everything else is *moved aside* (Milestone 0) and deleted later, never ported. Where the active E2E suite is weaker than the legacy KAT suite it replaced, the plan **closes those gaps first** (Milestone 1), against the *Python* implementation, so that the safety net exists before porting starts.
 
-## 1. Inventory of what is being ported
+**Non-goals:** changing CRDs, the Envoy version, or user-visible behavior. Intentional differences go on a "known differences" list and need separate approval.
 
-About 55k lines of Python (23.7k lines of non-test source).
+---
 
-| Area | Location | Lines | Role |
-|---|---|---|---|
-| **Core compiler** | `python/ambassador/src/ambassador` | ~17k | WATT snapshot → `ACResource`s → IR → Envoy v3 JSON |
-| `config/` | `config.py`, `acresource.py`, `acmapping.py`, `acpragma.py` | ~0.9k | `Config`: resource ingestion, per-kind/version validation, ordering, errors/notices |
-| `fetch/` | `fetcher.py`, `k8sprocessor.py`, `k8sobject.py`, `service.py`, `ingress.py`, `knative.py`, `secret.py`, `dependency.py`, `resource.py`, `location.py`, `ambassador.py` | ~1.9k | `ResourceFetcher`: parses WATT snapshot (k8s objects, Consul, Istio/FS secrets), annotation parsing, Ingress/Knative → Mapping/Host translation, dependency graph |
-| `ir/` | 29 files | ~7.5k | `IR` and `IR*` classes: Listener, Host, TLSContext, HTTPMapping(+Group), TCPMapping(+Group), Cluster, ServiceResolver, Auth, RateLimit, LogService, Tracing, CORS, retry, health-checks, etc. Includes `IR.save_*`/`IRResource` cache-aware lifecycle |
-| `envoy/` | `v3/*.py`, `common.py` | ~4.5k | `V3Config`: IR → Envoy bootstrap, listeners, routes, clusters, filters, TLS, tracing, ratelimit, runtime, admin |
-| `cache.py` | | 261 | Delta-aware IR/V3 cache (`Cache`, `NullCache`) |
-| `diagnostics/` | `diagnostics.py`, `envoy_stats.py` | ~1.2k | `Diagnostics` model for UI/JSON; Envoy stats scraping |
-| `reconfig_stats.py`, `utils.py`, `resource.py`, `compile.py`, `VERSION.py`, `constants.py` | | ~2.4k | Helpers (secret handlers, `ParsedService`, `SavedSecret`, `dump_json`, `RichStatus`, `Timer`…), reconfig statistics, CLI-ish `compile` |
-| **diagd** | `python/ambassador-diag/src/ambassador_diag` | ~2.4k + templates | Flask/gunicorn app: `/_internal/v0/{ping,features,watt,fs}`, `/ambassador/v0/{check_alive,check_ready,diag/,diag/<src>,favicon.ico}`, `/metrics`; background config-loading thread, snapshot rotation, `ambex` signalling (SIGHUP), banner/tracking, jinja templates (`diag.html`, `overview.html`, `system-info.html`, `guidance.html`) |
-| **Entrypoint script** | `python/entrypoint.sh`, `start-for-telepresence.sh` | ~120 | Shell glue; already just `exec busyambassador entrypoint` |
-| **Test harness** | `python/kat`, `python/tests` | ~28k | `kat` harness (builds manifests, runs `kat-client`), ~45 KAT suites, 40 unit tests, 6 integration tests |
-| **Test fixtures** | `docker/test-auth/auth.py`, `docker/test-shadow/shadow.py`, `docker/test-stats/{stats-test,stats-web}.py` | ~450 | Small Python test services used by KAT |
-| **Build/release tooling** | `make-gorel.py`, `charts/helmify-crds.py`, `tools/src/py-list-deps.py`, `releng/lib/*.py` | ~1.7k | Release/Helm/dependency-licence generation |
+## 1. What the active workflows actually use
 
-### Existing seams that make this tractable
+Active workflows: `ci.yaml` (orchestrator) → `lint.yaml`, `gotest.yaml`, `pytest.yaml`, `build-charts.yaml`, `build-images.yaml`, `test-images.yaml`, `release.yaml`; plus `changelog.yaml`. (`.github/workflows/deprecated/*` is inactive and ignored.)
 
-* **Process boundary.** Go's `cmd/entrypoint` already owns the watcher and talks to diagd *only* over HTTP on a Unix socket (`cmd/entrypoint/diagd_client.go`, `env.go: GetDiagdSocketPath/GetDiagdArgs/GetEventUrl`) and the healthcheck proxy (`healthcheck_server.go: diagdPathAllowed`). A Go diagd can be dropped in behind that socket.
-* **Output boundary.** diagd writes `envoy.json`/`envoy-*.json` and signals `ambex` (Go, `pkg/ambex`), which ingests it. Equivalence at this file is a precise, diffable target.
-* **Input boundary.** The WATT snapshot (JSON) is Go-produced (`cmd/entrypoint/snapshot.go`, `irtype.go`).
-* **Go already has** typed CRDs (`pkg/getambassador.io/v3alpha1`), Envoy protobuf bindings (`pkg/api/envoy`), kates/k8s helpers, and `pkg/diagnostics`, `pkg/emissaryutil`.
+| Workflow | What it runs | Python involvement |
+|---|---|---|
+| `lint.yaml` | `make lint` → golangci-lint, **mypy + ruff on `python/`**, `ct lint` charts | Python lint only exists for the code being ported; disappears with it |
+| `gotest.yaml` | `make gotest` → `uv run go test -race ./...` | **Go tests spawn the real Python `diagd`** (`cmd/entrypoint/testutil_fake_test.go` does `LookPath("diagd")`; `pkg/acp/diagd_test.go`, `ambassador_test.go`; `cmd/entrypoint/{notify,healthcheck_server,unrelated_mappings}_test.go`). `uv run` exists to put diagd on PATH. These are the best *existing* end-to-end oracle for the compiler |
+| `pytest.yaml` | `make pytest-unit-tests` → **only `python/tests/src/tests/unit/` (40 files)** | The unit tests are the *only* Python tests in CI |
+| `build-charts.yaml` | `make charts` → `helmify-crds` → **`charts/helmify-crds.py`** | Build-time Python script |
+| `build-images.yaml` | goreleaser; `make .goreleaser.yaml` → **`make-gorel.py`**; components `apiext emissary kat-client kat-server test-auth test-shadow test-stats`; reads version from `python/ambassador.version` | Python in the emissary image (`docker/emissary/Dockerfile` builds `ambassador` + `ambassador-diag` wheels); `make-gorel.py`; `docker/test-auth/auth.py`, `docker/test-shadow/shadow.py`, `docker/test-stats/*.py` |
+| `test-images.yaml` | k3d + helm install + slots + **Chainsaw** running `test/e2e/fixtures/*` (146 fixtures) with Go `cmd/kat-client` and `cmd/kat-server` | Exercises diagd/ambassador end-to-end; uses `test-auth` and `test-stats` images (not `test-shadow`; no fixture uses it) |
+| `release.yaml` | pushes artifacts built above | none directly |
+| `changelog.yaml` | `towncrier` (third-party PyPI tool) and **`releng/changelog-consume`** (stdlib-only Python script) | one script to port; towncrier is an external tool (see §9) |
 
-## 2. Guiding strategy
+### 1.1 Python that is **active** (to be ported)
 
-1. **Differential testing is the primary correctness tool.** Keep the Python implementation alive and runnable until the very last milestone. Build a *golden corpus* from the Python implementation and require the Go implementation to reproduce it byte-for-byte (after canonicalisation) at each layer: ACResources, IR dump, Envoy JSON, `/diag` JSON.
-2. **Port bottom-up along the pipeline, verify at each stage's output,** then swap in the Go implementation behind a feature switch (`AMBASSADOR_COMPILER=python|go`) and finally delete Python.
-3. **Typed, not dict-based.** Python passes `dict`-like `Resource`s everywhere. In Go, use typed structs for the IR and the Envoy config where feasible (using the existing `pkg/api/envoy` protobufs, marshalled with `protojson`), but keep an escape hatch (`map[string]any`) for pass-through fields (`envoy_override`, `typed_config`, `ambassador_id` matching). Resolve JSON key-ordering with a canonicaliser used only in tests.
-4. **No milestone is "done" until its verification gate passes in CI** and the previous gates still pass.
-5. **Layout.** New packages under `pkg/`, deliberately not mirroring Python:
-   * `pkg/aconf` – config ingestion/validation (`config/`)
-   * `pkg/fetch` – snapshot → resources (`fetch/`)
-   * `pkg/ir` – IR (`ir/`, `cache.py`, `utils.py` parts)
-   * `pkg/envoycfg` – IR → Envoy (`envoy/`)
-   * `pkg/diagd` (+ `cmd/diagd` registered in `busyambassador`) – server, diagnostics, stats, templates (`go:embed`)
-   * `pkg/katharness` – port of `python/kat` (tests only)
+| # | Item | Used by |
+|---|---|---|
+| A | `python/ambassador` (compiler: config → fetch → IR → Envoy v3, cache, diagnostics, stats; ~17k LoC) | image, gotest fakes, unit tests, e2e |
+| B | `python/ambassador-diag` (`diagd`: Flask/gunicorn server, templates; ~2.4k LoC) | image, gotest fakes, e2e |
+| C | `python/tests/src/tests/unit/*` (40 files + `testdata/`) | `pytest.yaml` |
+| D | `docker/test-auth/auth.py`, `docker/test-stats/{stats-test,stats-web}.py` | e2e fixtures (extauth, no-ui, header-routing-auth, circuitbreaker, statsd, dogstatsd) |
+| E | `docker/test-shadow/shadow.py` | built in CI; **no e2e fixture uses it today** → ported only when the shadow gap (G1) is closed |
+| F | `charts/helmify-crds.py` | `make charts` |
+| G | `make-gorel.py` (+ `gorel.prologue`) | `make .goreleaser.yaml` |
+| H | `releng/changelog-consume` | `changelog.yaml` |
+| I | `python/entrypoint.sh` Python-ish glue / `python/ambassador.version` file | image, workflows (the *file* moves; it is data, not code) |
+| J | Python lint/venv plumbing (`pyproject.toml`, `uv`, `lint/mypy`, `lint/black`, `python-virtual-environment`, `uv run` in `gotest`) | `lint.yaml`, `gotest.yaml`, `pytest.yaml` |
 
-## 3. Milestone 0 – Baseline, golden corpus, and test infrastructure
+### 1.2 Python that is **NOT used** by any active workflow (move aside, delete later, never port)
 
-**Purpose:** Make "equivalent" measurable before any porting.
+| Item | Evidence |
+|---|---|
+| **KAT**: `python/kat/*` (harness, parser, utils) and `python/tests/src/tests/kat/*` (≈45 suites, ~14k LoC) | Only run via `make pytest` / `pytest-run-tests`, which no workflow invokes; superseded by `test/e2e` (Chainsaw) |
+| `python/tests/src/tests/integration/*` (`test_bootstrap`, `test_header_case_overrides`, `test_knative`, `test_shadow`, `test_tracing`, `test_watt_scaling`, manifests, `utils.py`) | Same: only `make pytest-integration`; not in CI |
+| Python test support: `tests/{kubeutils,manifests,runutils,selfsigned,utils,_forward}.py` | Used only by KAT/integration |
+| `releng/lib/*.py` (`ansiterm`, `check_artifacts`, `gitutil`, `mirror_artifacts`, `start_release_updates`, `uiutil`) and every `releng/*` script except `changelog-consume` (`00-release-start`, `release-ga-check`, `release-mirror-images`, `release-rc-check`, …, `release.mk`) | Manual release-manager tooling, referenced only by `build-aux/builder.mk` release targets; no workflow calls them |
+| `tools/src/py-list-deps.py` | Declared in `build-aux/tools.mk`, not invoked by any workflow/target |
+| `python/start-for-telepresence.sh`, `python/README.md` | developer convenience |
+| `make pytest*` targets, `python-integration-test-environment`, `push-pytest-images`, `lint-pytest` helpers | no workflow calls them |
+| `.github/workflows/deprecated/*` | inactive |
+
+(Unused ≠ valueless: Milestone 1 mines KAT for *behaviors* the active suite lacks, then KAT is quarantined.)
+
+---
+
+## 2. Existing seams that make the port tractable
+
+* **Process boundary.** Go `cmd/entrypoint` already talks to diagd only via HTTP on a Unix socket (`diagd_client.go`, `env.go: GetDiagdSocketPath/GetDiagdArgs/GetEventUrl`; `healthcheck_server.go: diagdPathAllowed`). A Go `diagd` can drop in behind it with no entrypoint change.
+* **Output boundary.** diagd writes `envoy.json` (+ snapshots) and signals `ambex` (`pkg/ambex`). Equivalence at this file is exact and diffable.
+* **Input boundary.** The WATT snapshot is Go-produced (`cmd/entrypoint/snapshot.go`).
+* **Existing Go test fakes** (`testutil_fake_test.go` etc.) already run snapshot → diagd → `envoy.json` → ambex, making them a ready harness for swapping implementations.
+* **E2E.** 146 Chainsaw fixtures + `cmd/kat-client`/`cmd/kat-server` (already Go) verify real traffic behavior through real Envoy.
+* **Go libraries:** typed CRDs (`pkg/getambassador.io`), Envoy protobufs (`pkg/api/envoy`), `pkg/kates`, `pkg/diagnostics`, `pkg/emissaryutil`.
+
+## 3. Strategy
+
+1. **Differential testing is the primary tool.** Python stays runnable until the last milestone. A golden corpus produced by Python must be reproduced by Go at each pipeline stage (resources → IR → Envoy JSON → diag JSON).
+2. **Port bottom-up, verify each stage, then swap** behind a switch (`AMBASSADOR_DIAGD=python|go`), flip the default, delete Python.
+3. **Typed where practical** (existing protobufs + `protojson`), with `map[string]any` escape hatches for pass-through fields (`envoy_override`, `typed_config`).
+4. **E2E is necessary but not sufficient.** Chainsaw tests assert traffic behavior; they cannot catch subtle Envoy-config differences, diag-UI regressions, or error-message changes. Golden diffs cover that; E2E covers "it still really works".
+5. **No milestone is done until its gate passes in CI and earlier gates still pass.** `main` stays releasable; Python stays default until Milestone 10.
+6. **Layout (new, deliberately not mirroring Python):** `pkg/aconf`, `pkg/fetch`, `pkg/ir`, `pkg/envoycfg`, `pkg/diagd` (+ `cmd/diagd` wired into `busyambassador`; templates via `go:embed`), `pkg/portdiff` (test-only differ).
+
+---
+
+## 4. Milestone 0 — Scope cut: quarantine unused code, record the CI baseline
+
+**Purpose:** make the port's surface exactly what CI exercises, and make that measurable.
 
 **Work**
-1. Record the current baseline: run `make pytest-unit` (`uv run pytest python/tests/src/tests/unit`) and `make pytest` (KAT+integration); store pass/fail/skip lists as `DevDocumentation`-adjacent CI artefacts. Any test skipped/failing today is explicitly listed as "pre-existing".
-2. **Corpus collection.** Create `test/portcorpus/` containing inputs and Python-produced outputs. Sources of inputs:
-   * `python/tests/src/tests/unit/testdata/**` (cache_*, canary_groups `*_in/_out`, listeners `*_in`)
-   * All YAML embedded in unit tests (`test_ir.py`, `test_mapping.py`, `test_listener*.py`, `test_route.py`, `test_hcm.py`, `test_tls`, …)
-   * All manifests generated by KAT: instrument `python/kat` (`Node.manifests()`/`config()`) to dump every `Ambassador` module/Mapping/Host/etc. each `t_*.py` suite emits, one corpus entry per suite variant (hundreds of cases).
-   * `cmd/entrypoint/testdata` and `cmd/entrypoint/testutil_fake_*` snapshots (real WATT snapshots).
-   * `docs/` and `manifests/` YAML examples (Mappings, Hosts, Listeners, TLS, Ingress).
-3. A Python **dump tool** (`python/ambassador/.../compile.py` already has `Compile`) extended in a *throw-away* script to emit, per corpus input, in stages: `aconf.json` (resources + errors/notices), `ir.json` (`IR.as_dict()`), `envoy.json` (`V3Config.as_dict()`), `diag.json` (`Diagnostics.as_dict()`), plus `features.json`. Check outputs into `test/portcorpus/golden/` (or fetch from an artifact if too large).
-4. **Canonicaliser + differ** in Go (`pkg/portdiff`): sorts object keys, normalises numbers/durations, strips known-volatile fields (timestamps, `rkey` ordering, uuids, versions), and prints readable JSON diffs. Documented list of ignorable fields is itself reviewed.
-5. A `make go-port-check` target that, for each stage, runs the Go implementation over the corpus and diffs with golden. Initially all stages are "skipped".
-6. Establish **coverage** of Python (`coverage.py`) over unit + KAT-driven corpus runs to find Python code paths that no corpus entry reaches; add corpus entries until the compiler packages are ≥ 90% line covered. Each uncovered branch is either covered by a new input or justified as dead code.
+1. Produce a one-page CI-usage inventory (this document's §1) and have maintainers sign off on §1.2 before anything moves.
+2. **Move aside, don't delete** (one mechanical PR; `git mv`): create `legacy/` (or `attic/`) containing `legacy/python-kat/` (`python/kat`, `python/tests/.../kat`, `.../integration`, test support modules), `legacy/releng/` (all `releng/*` except `changelog-consume`, plus `releng/lib`), `legacy/tools/py-list-deps.py`, `legacy/python-misc/` (telepresence script). Remove the corresponding dead `make` targets (`pytest`, `pytest-integration`, `python-integration-test-environment`, `push-pytest-images`) or point them at `legacy/` with a deprecation notice. Add `legacy/README.md`: *"Unused by CI as of <date>; mined for coverage gaps in Milestone 1; delete after Milestone 10."*
+3. Keep `python/ambassador.version` working; later relocated (Milestone 9).
+4. Record the baseline: pass/skip lists from `make pytest-unit-tests`, `make gotest`, and a full `test-images` Chainsaw run (per-fixture result and duration). Pre-existing failures/flakes are listed explicitly.
+5. Add a CI job (or script) asserting nothing outside `legacy/` imports from it.
 
-**Verification gate:** corpus builds reproducibly (running the dump tool twice gives identical output after canonicalisation); differ unit tests pass; Python-vs-Python self-diff is empty; baseline test report is committed.
+**Verification gate:** CI is green with *identical* results to the baseline after the move (unit, gotest, lint, charts, images, e2e). Nothing in the diff changes behavior.
 
-## 4. Milestone 1 – Foundations: utilities, resources, errors
+## 5. Milestone 1 — Close E2E coverage gaps (before any porting)
 
-**Ports:** `utils.py` (non-HTTP parts: `RichStatus`, `SavedSecret`, `SecretInfo`, `SecretHandler`/`NullSecretHandler`/`FSSecretHandler`/`KubeSecretHandler`, `ParsedService`/`parse_service`/`parse_bool`/`dump_json`/`parse_json`/`dict_to_yaml`/`kube_service_name`/`ambassador_id matching`/`hostglob_matches`/`Timer` etc.), `resource.py` (`Resource`, `Resource.from_dict`), `config/acresource.py`, `constants.py`, `VERSION.py`, `envoy/common.py` (`EnvoyRoute`, `EnvoyCluster` helpers) and `envoy/v3/v3cidrrange.py`, `reconfig_stats.py`.
+**Why:** KAT was the broad regression net; Chainsaw fixtures replaced most of it, but not all. Since KAT will be deleted and the port replaces the compiler under E2E, gaps must be filled **while the Python implementation is still the reference**, so each new fixture is proven correct on Python first.
 
-**Existing tests to reuse (port 1:1 to Go table tests, same inputs):**
-`test_qualify_service.py`, `test_hostglob_matches.py`, `test_cidrrange.py`, `test_timer.py`, `test_envvar_expansion.py`, `test_reconfig_stats.py`, `test_lookup.py`, `test_acme_privatekey_secrets.py`, parts of `test_statsd.py`. Existing Go tests in `pkg/emissaryutil` / `cmd/entrypoint/parse_service_test.go` serve as cross-checks.
+**Method**
+1. Mechanically map every KAT test class and every `integration/test_*.py` case → Chainsaw fixture (script over `legacy/python-kat/` and `test/e2e/fixtures/`; maintained as `DevDocumentation/port-plan-coverage.csv` or a PR checklist). Anything unmapped is a gap; each gap is either (a) new fixture, (b) new Go unit/golden test, or (c) explicitly waived with justification.
+2. Do the mapping by *behavior*, not name: for each KAT class extract the Ambassador config, the queries and the expected results, and check an equivalent fixture asserts the same observable facts.
 
-**New tests:**
-* Property/fuzz tests (`testing/quick` or `go-fuzz`) generating random service strings, host globs, CIDRs and comparing against the **Python implementation called as a subprocess oracle** (a tiny `python -m` helper that reads JSON cases on stdin). Fuzz for ≥ 100k cases each for `parse_service`, `hostglob_matches`, `CIDRRange`, `qualify_service_name`.
-* `parse_bool`/duration parsing edge cases (`durationpy` semantics: "1.5s", "3d" etc.) – explicit table from Python behavior.
-* Secret handlers: temp-dir tests for `FSSecretHandler` (PEM/tls.crt/key naming, `ca.crt`, `user.key`, `cert-chain`) comparing the files written with Python's.
+**Gaps identified in a first pass (confirm with the mechanical mapping):**
 
-**Gate:** all above pass; fuzz oracle shows 0 divergences; Python tests for these files can be deleted *only* once their Go twins pass.
+| ID | Gap | Legacy source | Remedy |
+|---|---|---|---|
+| G1 | **Shadow/mirroring** has no fixture; `test-shadow` image is built but unused | `t_shadow.py`, `integration/test_shadow.py` | new fixture `mapping-shadow` using `test-shadow` (also validates its Go port) |
+| G2 | **TLS matrix** only partially covered (Host-oriented fixtures + istio secret + signature algorithms exist) | `t_tls.py`: `TLSContextsTest` (SNI/multiple contexts), `TLSContextProtocolMin/MaxVersion`, `TLSContextCipherSuites`, `TLSOriginationSecret`, `TLSInvalidSecret`, `TLSCoalescing`, `TLSInheritFromModule`, `TLSIngressTest`, non-Host `ClientCertificateAuthentication*` | new fixtures: `tls-min-version`, `tls-max-version`, `tls-cipher-suites`, `tls-sni-multiple-contexts`, `tls-invalid-secret`, `tls-coalescing`, `tls-inherit-from-module`, `tls-origination-secret`, `tls-ingress`, `tlscontext-client-cert` |
+| G3 | **Envoy access-log / log-format** options | `t_envoy_logs.py` | new fixtures (`envoy-logs-text`, `-json`, `-path`) asserting log content via pod logs |
+| G4 | **Rate limit** REST/v0/v1 variants (only gRPC, TLS, invalid-protocol present) | `t_ratelimit.py` | new `ratelimit-v1`, `ratelimit-v0` fixtures |
+| G5 | **Ingress**: TLS ingress, Knative | `t_ingress.py` (`TLSIngressTest`), `integration/test_knative.py` | fixture `ingress-tls`; `knative-ingress` (if Knative support remains supported; else document removal) |
+| G6 | **Bootstrap / header-case / HTTP1 options** | `integration/test_bootstrap.py`, `test_header_case_overrides.py` | fixtures `bootstrap-*`, `header-case-overrides` |
+| G7 | Remaining mapping/option tests (`t_mappingtests_default`, `t_mappingtests_plain`, `t_optiontests`, per-mapping CORS, `HostCRDNo8080`, listener/`t_basics` variants) | respective KAT files | mapped in step 1; add fixtures for any unmapped behavior |
+| G8 | **diagd surface has no E2E at all**: `/ambassador/v0/diag/` (+ `?json`, `?loglevel`, `?mode`), `/ambassador/v0/check_alive`/`check_ready`, `/metrics`, `/ambassador/v0/diag/<source>`, features, snapshot files, ready-after-first-config, bad-config handling (previous config retained, errors surfaced) | `t_basics`/`t_stats`/diag queries in KAT; only `no-ui*` fixtures exist | new `diagd-*` fixtures plus Go **contract tests** (see Milestone 8), recorded against Python |
+| G9 | **Reconfiguration behavior**: incremental updates (add/remove/modify Mapping, Host, Secret, Service) produce correct live traffic changes; large snapshots | `integration/test_watt_scaling.py` | new fixture `reconfig-churn` (apply/modify/delete in sequence with probes) + Go cache-transparency tests (Milestone 6) |
+| G10 | **Tracing integration** variants beyond present fixtures | `integration/test_tracing.py` | mapped in step 1 |
 
-## 5. Milestone 2 – Config ingestion (`config/`) and the fetch layer (`fetch/`)
+For non-traffic-observable behavior (config validation messages, ordering, defaults) E2E is the wrong tool; those gaps are filled by the golden corpus (Milestone 2) and the ported unit tests (Milestones 3–7).
 
-**Ports:** `config/config.py` (`Config`: `load_all`, `safe_store`, `ambassador_module_config`, per-kind processing order, schema/CRD-version tolerance, errors/notices/`diag` bookkeeping, `ambassador_id` filtering), `acmapping.py`, `acpragma.py`; `fetch/*` (everything: `ResourceFetcher.parse_watt`, `parse_yaml`, `parse_k8s`, `K8sProcessor` variants incl. `AggregateKubernetesProcessor`, `DeduplicatingKubernetesProcessor`, `CountingKubernetesProcessor`, `ServiceProcessor`, `IngressProcessor` (+ `IngressClass`), `KnativeIngressProcessor`, `SecretProcessor`, `DependencyManager`, `ResourceManager`, `Location`, `AmbassadorProcessor` (annotation parsing)).
+**Verification gate:** every new/changed fixture passes on the **Python** implementation in `test-images` (3 consecutive runs, to catch flakes); each new fixture is *mutation-checked* once (deliberately break the relevant behavior, e.g. alter the TLS min version, and confirm the fixture fails); coverage CSV shows zero unmapped, un-waived KAT behaviors; then KAT is considered fully superseded and `legacy/python-kat` is eligible for deletion at any time.
 
-Note: the Go entrypoint already pre-validates/normalises many types (`resource_validator.go`, `interesting_types.go`). Port the Python semantics faithfully first; consolidating with the Go entrypoint is a later optional clean-up.
+## 6. Milestone 2 — Golden corpus, differ, test infrastructure
 
-**Existing tests:** `test_fetch.py`, `test_ambassador_module_validation.py`, `test_irmapping.py` (ingestion parts), `test_host_redirect_errors.py`, `test_error_response_unsupported.py`, `test_envvar_expansion.py`, and the Ingress/Knative flows from `t_ingress.py` and `integration/test_knative.py` (as corpus inputs only at this stage). Go tests in `cmd/entrypoint` (`host_semantic_test.go`, `unrelated_mappings_test.go`) remain unchanged.
+**Purpose:** make "equivalent" measurable at every pipeline stage.
 
-**New tests:**
-* **Stage-1 golden diff:** for every corpus input, Go `aconf.json` (all resources in order, with `rkey`, `location`, `kind`, `apiVersion`, `name`, `namespace`, errors, notices) must equal golden.
-* Negative corpus: malformed YAML, unknown kinds, wrong apiVersions, missing required fields, duplicate resources, annotation-in-service cases, multi-document annotations, invalid UTF-8, `ambassador_id` mismatches. Expect identical error messages (these are user-visible in diag) – compare text exactly.
-* Ingress / IngressClass / Knative → Mapping/Host translation tables, including TLS secret references and default backend handling.
-* Dependency-manager ordering tests (secrets before IR consumers; cycles).
+**Work**
+1. **Corpus inputs** (`test/portcorpus/`): `unit/testdata/**`; every YAML in the 40 unit tests; **all manifests under `test/e2e/fixtures/*/manifests.yaml`** (146 real, CI-relevant configs) plus the new Milestone 1 fixtures; WATT snapshots from `cmd/entrypoint/testdata` and the `testutil_fake_*` fakes; `manifests/`/`docs/` examples. (Legacy KAT configs are mined only for gap analysis, not as a corpus source.)
+2. **Dump tool** (throw-away Python script using `ambassador.compile`): per input emit `aconf.json`, `ir.json`, `econf.json` (Envoy), `diag.json`, `features.json`. Commit under `test/portcorpus/golden/`.
+3. **Canonicaliser + differ** `pkg/portdiff`: sorts keys, normalizes numbers/durations, strips documented volatile fields, readable diffs.
+4. `make go-port-check`: runs the Go implementation across the corpus per stage and diffs against golden; stages start "skipped".
+5. **Python coverage** (`coverage.py`) of unit tests + corpus run to find un-exercised branches; add corpus entries until the compiler packages reach ≥ 90% line coverage; every remaining uncovered branch is justified (dead code) or covered by a ported unit test.
+6. **Go-test-fake matrix:** parametrize the existing `cmd/entrypoint` fakes so they can run against `AMBASSADOR_DIAGD=python|go` (default python); removes the `uv run` dependency later.
 
-**Gate:** Stage-1 diff empty on 100% of corpus; unit tests above pass.
+**Gate:** corpus regenerates reproducibly; Python-vs-Python diff empty; differ unit tests pass; fakes still green with python.
 
-## 6. Milestone 3 – IR: leaf resources
+## 7. Milestones 3–7 — Port the compiler (library work, offline verification)
 
-**Ports** (those without heavy cross-resource logic): `irresource.py`, `irfilter.py`, `irbuffer.py`, `irgzip.py`, `ircors.py`, `irretrypolicy.py`, `iripallowdeny.py`, `irhealthchecks.py`, `irlogservice.py`, `irratelimit.py`, `irtracing.py`, `irauth.py`, `irutils.py`, `ircluster.py`, `irserviceresolver.py` (Kubernetes/Consul/endpoint resolvers), `irambassador.py` (the `Ambassador` module → `IRAmbassador`, incl. defaults, `envoy_log_*`, `lua_scripts`, `error_response_overrides`, `max_request_headers_kb`, HTTP/2 protocol options, header case overrides, `x-forwarded-proto` handling, `ip_allow/deny`, `diagnostics`, `server_name`, etc.), and the `IR` shell in `ir.py` (constructor, `save_resource`, `save_filter`, `save_host`, `get_cluster`, `add_cluster`, `ir_resolvers`, `IR.features()`, `IR.as_dict()`, `IR.agent_*`, `diag_*`/`dump`).
+Each milestone ports Python modules into Go packages, ports the listed **active** unit tests (`python/tests/src/tests/unit/*`, run by `pytest.yaml`) to Go next to the new code (same inputs and expected outputs), and adds the new tests listed. Once a milestone's Go tests pass in CI, the corresponding Python unit test files are deleted in that same PR (so `pytest.yaml` shrinks monotonically and CI keeps proving the remainder).
 
-**Existing tests:** `test_irauth.py`, `test_irlogservice.py`, `test_irratelimit.py`, `test_healthchecks.py`, `test_cluster_options.py`, `test_cluster_resolver_sharing.py`, `test_buffer_limit_bytes.py`, `test_common_http_protocol_options.py`, `test_max_request_header.py`, `test_ambassador_module_validation.py`, `test_ir.py` (relevant parts), `test_cache.py` (basic, see M6).
+### Milestone 3 — Foundations, config ingestion, fetch
+**Ports:** `utils.py` (non-HTTP: `RichStatus`, secret handlers `SecretHandler/NullSecretHandler/FSSecretHandler/KubeSecretHandler`, `SavedSecret`, `ParsedService`, `parse_bool`, `dump_json`, host-glob matching, `Timer`, …), `resource.py`, `config/*` (`Config`, `ACResource`, `ACMapping`, `ACPragma`), `fetch/*` (`ResourceFetcher`, K8s/Service/Ingress/IngressClass/Knative/Secret processors, `DependencyManager`, annotations), `constants.py`, `reconfig_stats.py`, `envoy/common.py`, `v3cidrrange.py`.
+**Active unit tests ported:** `test_qualify_service`, `test_hostglob_matches`, `test_cidrrange`, `test_timer`, `test_envvar_expansion`, `test_reconfig_stats`, `test_lookup`, `test_acme_privatekey_secrets`, `test_fetch`, `test_ambassador_module_validation`, `test_host_redirect_errors`, `test_error_response_unsupported`.
+**New tests:** Python-subprocess **oracle fuzzing** for `parse_service`, host globs, CIDRs, durations (≥100k cases, 0 divergences); `FSSecretHandler` file-layout comparison; **Stage-1 golden diff** (resources, order, errors, notices, verbatim messages) over the full corpus; negative corpus (malformed YAML, unknown kinds/versions, duplicates, bad `ambassador_id`, multi-doc annotations); Ingress/IngressClass/Knative → Mapping/Host translation tables.
+**Gate:** Stage-1 diff empty on 100% of corpus; ported tests pass; fuzz clean.
 
-**New tests:**
-* **Stage-2 golden diff (partial):** IR sections for `ambassador`, `filters`, `clusters`, `resolvers`, `log_services`, `tracing`, `ratelimit`, `tls_contexts` (from `Ambassador`-module-only corpus entries first).
-* Cluster naming/hash stability: cluster names (`cluster_<svc>_<ns>_<hash>`) must be identical; unit tests with property checks against the Python oracle (`fuzz` on service/ns/ports/TLS ctx).
-* Resolver tests with fake endpoint/Consul data from `cmd/entrypoint/testdata` and `consul_test.go` fixtures.
+### Milestone 4 — IR
+Split into gated sub-steps.
+* **4a – leaf resources:** `irresource`, `irfilter`, `irbuffer`, `irgzip`, `ircors`, `irretrypolicy`, `iripallowdeny`, `irhealthchecks`, `irlogservice`, `irratelimit`, `irtracing`, `irauth`, `irutils`, `ircluster`, `irserviceresolver`, `irambassador` (the `Module`), IR shell in `ir.py`. Tests ported: `test_irauth`, `test_irlogservice`, `test_irratelimit`, `test_healthchecks`, `test_cluster_options`, `test_cluster_resolver_sharing`, `test_buffer_limit_bytes`, `test_common_http_protocol_options`, `test_max_request_header`. New: cluster-name/hash stability fuzz vs Python oracle; resolver tests with Go Consul/endpoint fixtures.
+* **4b – TLS & Hosts:** `irtlscontext`, `irtls`, `irhost` (+ ACME, redirect, selectors). Tests ported: `test_host_tls_signature_algorithms`, `test_acme_privatekey_secrets` (remaining), `test_hostglob_matches`. New: IR diff of `tls_contexts`/`hosts` incl. per-host errors, using all `host-*`/`tls*` fixtures and the G2 fixtures.
+* **4c – Mappings:** `irbasemapping(group)`, `irhttpmapping(group)`, `irtcpmapping(group)`, `irmappingfactory`. Tests ported: `test_mapping`, `test_mapping_canary_group` (+ `canary_groups/*_in/_out.yaml`), `test_irmapping`, `test_tcpmapping_weight`, `test_tcpmapping_hostbinding`. New: group ordering, weight normalization (0/unset/>100), conflicts/duplicates diagnostics, `mappingSelector` binding.
+* **4d – Listeners & finalize:** `irlistener`, full `ir.py` pipeline ordering. Tests ported: `test_listener`, `test_listener_common_http_protocol_options`, `test_listener_http_protocol_options`, `test_listener_statsprefix`, `test_ir`, `test_tcpmapping_hostbinding`.
+**Gate:** full **Stage-2 IR diff** empty over the corpus; unreached-branch report shows no unported branch.
 
-**Gate:** IR diff empty for the "leaf" subset of corpus; unit tests pass.
+### Milestone 5 — IR → Envoy v3
+**Ports:** `v3config`, `v3bootstrap`, `v3admin`, `v3_static_resources`, `v3runtime`, `v3ready`, `v3listener`, `v3route`, `v3httpfilter`, `v3cluster`, `v3tls`, `v3tracing`, `v3ratelimit(action)`.
+**Active unit tests ported:** `test_route`, `test_router`, `test_hcm`, `test_ready`, `test_error_response_unsupported`, `test_statsd`, plus the Envoy-facing cases in the Milestone 4 tests.
+**New tests:** **Stage-3 diff** of `econf.json` over the corpus; **Envoy validation** (`envoy --mode validate`) of every Go-produced config in CI (`pkg/envoytest`); proto round-trip of each output (`protojson` → proto) to catch typos Python tolerated; per-filter `typed_config` snapshot tests; route-ordering/matcher tests.
+**Gate:** Stage-3 diff empty on 100%; Envoy validate passes on all.
 
-## 7. Milestone 4 – IR: TLS, Hosts, Listeners, Mappings
+### Milestone 6 — Cache and compile pipeline
+**Ports:** `cache.py`, `compile.py`, IR/V3 cache hooks, cache statistics; `cmd/` compile CLI.
+**Active unit tests ported:** `test_cache` (+ `cache_*.yaml` data), `test_reconfig_stats`, `test_timer`.
+**New tests:** **cache transparency** — for each corpus input and each *sequence* of mutated snapshots (add/remove/modify Mapping/Host/Service/Secret), incremental output equals from-scratch output, under `-race`; invalidation tests; benchmark on large synthetic snapshot (replacing `test_watt_scaling` intent; Go must be no slower than Python).
+**Gate:** Stages 1–3 still empty; transparency tests pass.
 
-The most intricate part. It is split into three sub-steps, each with its own gate.
+### Milestone 7 — Diagnostics model and Envoy stats
+**Ports:** `diagnostics/diagnostics.py`, `diagnostics/envoy_stats.py`, IR diag hooks.
+**Active unit tests ported:** `test_envoy_stats`.
+**New tests:** **Stage-4 diff** of `diag.json` per corpus entry (incl. `loglevel`/`mode`/`filter` variants); recorded real `/stats` payloads fed to both implementations, comparing computed health and rates.
+**Gate:** Stage-4 diff empty.
 
-**4a. TLS and Hosts:** `irtlscontext.py`, `irtls.py`, `irhost.py` (`IRHost`, `HostFactory`, ACME handling, redirect/`requestPolicy`, `tlsSecret`/`tlsContext`, `selector`, `mappingSelector`, `hostname` wildcard rules, `insecure.action`, `tls` min/max/cipher/alpn/sigalgs/`sni`/`cert_required`), plus `IR.finalize` secret-resolution paths.
-Tests: `test_host_tls_signature_algorithms.py`, `test_hostglob_matches.py`, `test_host_redirect_errors.py`, `test_acme_privatekey_secrets.py`, `t_tls.py` & `t_hosts.py` configs via corpus, `listeners/host_missing_tls_in.yaml`. New: diff of `tls_contexts`, `hosts`, and per-host errors.
+At the end of Milestone 7 **all 40 files under `python/tests/.../unit` are ported or explicitly waived**; `pytest.yaml` is then removed from `ci.yaml` (and from the `release` needs list) in the same PR that confirms the ported Go tests run in `gotest.yaml`.
 
-**4b. Mappings:** `irbasemapping.py`, `irbasemappinggroup.py`, `irhttpmapping.py`, `irhttpmappinggroup.py` (canary weights, `add_mapping`, `finalize`, header/query/regex matching, `precedence`, `host_redirect`, `regex_rewrite`, `rewrite`, `shadow`, `timeout_ms`/`idle_timeout`, `circuit_breakers`, `load_balancer` policies/hash-policies, `auth`/`ratelimit` bypass, `cors`, `retry_policy`, `keepalive`, `labels`, `add_request_headers` etc.), `irtcpmapping.py`, `irtcpmappinggroup.py`, `irmappingfactory.py`.
-Tests: `test_mapping.py`, `test_mapping_canary_group.py` (+ `canary_groups/*_in/_out.yaml`), `test_irmapping.py`, `test_tcpmapping_weight.py`, `test_tcpmapping_hostbinding.py`, `test_route.py` (IR half), plus all `t_mapping*`, `t_headerrouting`, `t_queryparameter_routing`, `t_retrypolicy`, `t_circuitbreaker`, `t_regexrewrite_forwarding`, `t_redirect`, `t_shadow`, `t_tcpmapping`, `t_loadbalancer`, `t_cors`, `t_optiontests`, `t_request_header`, `t_ratelimit`, `t_ip_allow_deny` configs as corpus. New: mapping-group sort order, weight normalisation (`weight` = 0 / unset / sum > 100), duplicate-mapping and conflict diagnostics, `ambassador_id`/`mappingSelector` binding.
+## 8. Milestone 8 — `diagd` service
 
-**4c. Listeners & final IR:** `irlistener.py` (`IRListener`, `ListenerFactory`: protocol stacks, security models, Host↔Listener matching, `statsPrefix`, HTTP/1/2/3 options), remainder of `ir.py` (`IR.__init__` pipeline ordering, `finalize` ordering, `walk_saved_resources`, `route_cache` hooks, agent/`mapping_ir` helpers). Tests: `test_listener.py`, `test_listener_common_http_protocol_options.py`, `test_listener_http_protocol_options.py`, `test_listener_statsprefix.py`, `test_ir.py`, `test_hostglob_matches.py`, `t_basics`, `t_plain`, `t_hosts`, `t_tls`, `t_no_ui*` configs.
+**Ports:** all of `ambassador_diag/diagd.py`:
+* HTTP server on the Unix socket (`net/http`, no gunicorn) with identical routes/methods/status/headers/payloads: `/_internal/v0/{ping,features,watt,fs}`, `/ambassador/v0/{check_alive,check_ready,diag/,diag/<source>,favicon.ico}`, `/metrics` (Prometheus `client_golang` with the same names/labels/help).
+* Config-load worker with the same event-coalescing semantics, snapshot rotation (`snapshot-N.yaml`, `diff*.txt`, `aconf/ir/econf-*.json`; count from `AMBASSADOR_SNAPSHOT_COUNT`), ambex signalling, ready-after-first-config, features, banner/tracking, all `AMBASSADOR_*` env vars and CLI flags per `GetDiagdArgs`.
+* Templates (`diag.html`, `overview.html`, `system-info.html`, `guidance.html`, favicon) → `html/template` + `go:embed`, markup unchanged.
+* `jsonpatch` diffs, `expiringdict` (small TTL cache), JSON logging with the same field names.
+* New `cmd/diagd` registered in `busyambassador`; binary name `diagd` stays so `cmd/entrypoint` is untouched.
 
-**Gate (M4):** *full* Stage-2 IR diff empty over the entire corpus; all IR-oriented unit tests ported and passing; unreached-branch report from M0 coverage run shows no unported branches.
-
-## 8. Milestone 5 – IR → Envoy v3 (`envoy/`)
-
-**Ports:** `v3config.py`, `v3bootstrap.py`, `v3admin.py`, `v3_static_resources.py`, `v3runtime.py`, `v3ready.py`, `v3listener.py` (HCM, filter chains, TLS/SNI match, TCP proxy, proxy-protocol, `v3_listener` ordering, access logs, `use_remote_address`, `xff_num_trusted_hops`, `strip_matching_host_port`, `merge_slashes`, `reject_requests_with_escaped_slashes`, HTTP/3/QUIC where present), `v3route.py` (`V3Route`, `V3RouteVariants`, header/query/regex matchers, rewrite, redirect, shadow, retry, cors, timeouts, hash policy, per-route filters, `typed_per_filter_config`, ratelimit actions via `v3ratelimitaction.py`), `v3httpfilter.py` (auth, cors, gzip, buffer, lua, grpc_web/grpc_stats/bridge, ip allow/deny RBAC, router, ratelimit, tracing), `v3cluster.py`, `v3tls.py`, `v3tracing.py`, `v3ratelimit.py`.
-
-Implementation notes: build with `pkg/api/envoy` protobufs and `protojson`; where Python emitted raw dicts (including `envoy_override` merges and `typed_config` `@type`), port the dict logic but validate the output via `proto.Unmarshal` of the marshaled JSON to catch typos the Python version silently allowed. Output ordering (listeners/routes/clusters sort) must match Python.
-
-**Existing tests:** `test_route.py`, `test_router.py`, `test_hcm.py`, `test_ready.py`, `test_listener*.py`, `test_cluster_options.py`, `test_common_http_protocol_options.py`, `test_max_request_header.py`, `test_buffer_limit_bytes.py`, `test_irauth.py`, `test_irlogservice.py`, `test_irratelimit.py`, `test_healthchecks.py`, `integration/test_bootstrap.py`, `integration/test_tracing.py`, `integration/test_header_case_overrides.py`; Go `pkg/ambex` & `pkg/envoytest` tests.
-
-**New tests:**
-* **Stage-3 golden diff:** `envoy.json` (+ `ready`/`bootstrap` fragments) identical for all corpus entries.
-* **Envoy validation:** run the real Envoy binary (`envoy --mode validate -c`) over every Go-produced bootstrap/xDS dump in CI (`pkg/envoytest`), proving the config loads. Also load in ambex (`pkg/ambex`) via its existing tests.
-* Route-ordering and header/regex matcher tests extracted from `test_route.py`.
-* Snapshot tests for each HTTP filter's `typed_config` with all option combinations.
-
-**Gate:** Stage-3 diff empty on 100% of corpus; Envoy `validate` passes on all outputs; all unit tests above are ported and passing.
-
-## 9. Milestone 6 – Cache, compile pipeline, and CLI
-
-**Ports:** `cache.py` (`Cache`, `NullCache`, delta handling, invalidation graph, `dump`, cache stats), `compile.py`, `IR` cache hooks (`IRResource.cache_key`, `is_cached`, `reuse`), `V3Config` cache hooks, `Timer`-driven reconfig stats; a `cmd/` subcommand `ambassador-compile` (replacing `python -m ambassador.compile`) used by tests and the dump tool.
-
-**Existing tests:** `test_cache.py` (random + delta datasets `cache_*.yaml`) — **the most important equivalence test for this milestone**; `test_reconfig_stats.py`, `test_timer.py`.
-
-**New tests:**
-* **Cache transparency:** for every corpus input, compile with cache on vs. `NullCache`; outputs must be identical. For sequences of snapshots (delta corpus built by mutating inputs: add/remove/modify one Mapping/Host/Service/Secret), the incremental output after each step must equal a from-scratch compile of that step (`go test -race`).
-* Invalidation tests: modifying a TLS secret invalidates dependent hosts/clusters; removing a Mapping removes its routes.
-* Benchmarks vs Python on large synthetic snapshots (`test_watt_scaling.py` inputs) to confirm no regression; set a budget (Go must be ≥ as fast).
-
-**Gate:** Stage-1…3 diffs still empty; cache transparency tests pass; Go compile CLI reproduces `python -m ambassador.compile` output across corpus.
-
-## 10. Milestone 7 – Diagnostics model and Envoy stats
-
-**Ports:** `diagnostics/diagnostics.py` (`Diagnostics`, `DiagResult`, `DiagCluster`, `DiagRouteGroup`, `DiagSource`, overview/`as_dict`/`include_ssl_stuff`/error aggregation), `diagnostics/envoy_stats.py` (`EnvoyStats`, `EnvoyStatsMgr`: scrape `/stats`, parse, cluster health/request-rate calculations, update cadence), `IR` diag hooks (`IR.diag_*`).
-
-**Existing tests:** `test_envoy_stats.py`, `test_cluster_options.py` (diag cases), `t_stats.py`, `t_no_ui*.py`, parts of `test_ambassador.py`; Go `pkg/diagnostics` tests.
+**Active tests that verify it:** the whole **`gotest`** suite running through the fakes with `AMBASSADOR_DIAGD=go` (`cmd/entrypoint/*_test.go`, `pkg/acp/diagd_test.go`, `ambassador_test.go`, `pkg/emissaryutil`), then the full **Chainsaw E2E suite** (146 + Milestone 1 fixtures) against an image built with Go diagd.
 
 **New tests:**
-* **Stage-4 golden diff:** `Diagnostics.as_dict()` for each corpus entry (`diag.json`), including `?loglevel`, `?mode`, `?filter` variants.
-* Envoy-stats parser: feed recorded `/stats` payloads (capture from real Envoy in KAT) into Go and Python and compare computed health/rates.
+* **HTTP contract tests** (`pkg/diagd`): request/response pairs recorded from Python diagd — every route, access control (`Host`/`X-Forwarded-For`/non-local), 404/405/500, multi-MB `/watt` bodies, malformed bodies, concurrent posts, keep-alive behavior (re-evaluate the `IdleConnTimeout` workaround in `diagd_client.go`). JSON canonicalised; HTML whitespace/timestamps normalized.
+* `/metrics` comparison (names/types/labels; volatile values excluded).
+* Snapshot-history on-disk tests (names, rotation, retention).
+* Real `ambex` + Go diagd + real Envoy handshake (`pkg/envoytest`).
+* Failure semantics: bad snapshot keeps last good config; SIGTERM drains.
+* The G8/G9 E2E fixtures from Milestone 1 (now guarding the new server).
 
-**Gate:** Stage-4 diff empty; stats unit tests pass.
+**Gate:** contract suite passes; `gotest` with `AMBASSADOR_DIAGD=go` passes (3 consecutive runs, no new flakes); full Chainsaw suite on a Go-diagd image has results identical to the Milestone 0 baseline plus the new fixtures all green.
 
-## 11. Milestone 8 – diagd service
+## 9. Milestone 9 — Port the remaining active tools and test services
 
-**Ports:** `ambassador_diag/diagd.py` entirely:
-* HTTP server on the Unix socket (`net/http`; no gunicorn) with identical routes, methods, status codes and payloads: `/_internal/v0/{ping,features,watt,fs}`, `/ambassador/v0/{check_alive,check_ready,diag/,diag/<source>,favicon.ico}`, `/metrics` (Prometheus via `client_golang`, same metric names/labels/help text as `prometheus_client` registry).
-* Config-loading worker (single-writer queue replacing Python threads), `AmbassadorEventWatcher` semantics: event coalescing, `load_config_watt/fs`, `_load_ir` snapshot rotation (`snapshot-N.yaml`, `diff-*.txt`, `aconf-*.json`, `ir-*.json`, `econf-*.json`, retention `AMBASSADOR_SNAPSHOT_COUNT`), `ambex` notification (SIGHUP/PID file), `check_ready` gating on first config, `features` reporting, `tracking`/`banner`, `AMBASSADOR_*` env var parsing and CLI flags (`--no-debugging`, `--workers`, `--k8s`, `--no-watch`, `--kick`, `--notices`, `--banner-endpoint`, `--snapshot-path` etc., preserving `GetDiagdArgs`).
-* Templates: port Jinja2 (`diag.html`, `overview.html`, `system-info.html`, `guidance.html`, favicon) to `html/template` via `go:embed`; keep markup/CSS/JS identical.
-* `jsonpatch` (RFC 6902 diff used for `diff-*.txt` / `?patch`), `expiringdict` (→ small TTL cache), JSON logger (`python-json-logger` format → `slog`/`zap` JSON with the same field names, since KAT scrapes some log lines).
-* Admin-local-only enforcement (`AMBASSADOR_ALLOW_NON_LOCAL`/`t_no_ui_allow_non_local`), debug/`loglevel` endpoints.
-* A new `cmd/diagd` registered in `pkg/busy` / `cmd/busyambassador`; keep binary name `diagd` so `cmd/entrypoint/entrypoint.go` is unmodified.
-
-**Existing tests:** `test_ready.py`, `test_statsd.py`, `test_envvar_expansion.py`, `test_changelog_update.py` (not diagd-specific; see M11), `integration/test_bootstrap.py`, `test_header_case_overrides.py`, `test_tracing.py`, `test_shadow.py`, `test_watt_scaling.py`, `t_stats.py`, `t_no_ui.py`, `t_no_ui_allow_non_local.py`, `t_basics.py`, `t_envoy_logs.py`, Go tests `cmd/entrypoint/*_test.go` (`snapshot_server_test.go`, `healthcheck_server_test.go`, `diagd`-related fakes) — these already have a fake diagd contract.
-
-**New tests:**
-* **HTTP contract tests (`pkg/diagd`):** replay recorded request/response pairs from Python diagd (record via a proxy during KAT runs): status code, headers (`Content-Type`, cache headers), body (JSON canonicalised, HTML normalised for whitespace/timestamps). Cover every route, `Host`-header/`X-Forwarded-For` access control cases, 404/405/500 behaviors, large (multi-MB) `/watt` bodies, malformed bodies, concurrent posts, keep-alive reuse (the `IdleConnTimeout` workaround in `diagd_client.go` should be re-evaluated).
-* **Metrics test:** scrape Go `/metrics` and Python `/metrics` after the same snapshot sequence and compare metric names/types/labels (values for volatile gauges excluded).
-* **Snapshot-history tests:** post N snapshots, verify files on disk (names, rotation, counts).
-* **Ambex handshake test:** run real `ambex` + Go diagd; verify Envoy receives updates (`pkg/envoytest`).
-* **Crash/shutdown/signal tests:** SIGTERM drains, bad snapshot does not kill the server and leaves the last good config.
-* **Feature switch:** `AMBASSADOR_COMPILER`/`AMBASSADOR_DIAGD=go|python` allows running both in CI for A/B runs.
-
-**Gate:** HTTP contract suite passes; an end-to-end run of Emissary with Go diagd (Python still installed) passes the **whole KAT suite and integration suite** (see §12); no new flaky tests across 3 consecutive CI runs.
-
-## 12. Verification via full-system tests (applies from M8 onward, and repeated at M9/M10)
-
-KAT (`python/tests/src/tests/kat/*`, ~45 files) is the end-to-end oracle: it deploys Emissary in a cluster, sends queries via `kat-client` and checks responses. While `python/kat` is still Python (it is only a *test* harness), run the entire suite against the Go-diagd image:
-
-* `make pytest-unit` (until its tests are ported, run the Python tests against the Go compiler through the `ambassador-compile` shim/pytest adapter — optional but valuable) and `make pytest` (KAT + integration: `test_bootstrap`, `test_header_case_overrides`, `test_knative`, `test_shadow`, `test_tracing`, `test_watt_scaling`).
-* Go tests: `make gotest` (includes `cmd/entrypoint`, `pkg/ambex`, `pkg/diagnostics`, etc.).
-* Chart tests (`make test-chart`) and e2e (`build-aux/e2e.mk`).
-
-The pass/fail set must be identical to the M0 baseline.
-
-## 13. Milestone 9 – Flip the default; run both in shadow mode
-
-1. Make Go the default compiler/diagd in the image; leave the Python implementation selectable via env var for one release (rollback path).
-2. **Shadow-compare in CI/soak:** a debug mode where Go diagd also invokes the Python compiler on the same snapshot and logs any `envoy.json` diff (canonicalised). Run in the KAT suite and a long soak (replaying real-world snapshots contributed by maintainers/users, scrubbed of secrets) — zero diffs required.
-3. Performance and memory comparison under `test_watt_scaling.py` load (Go must be ≤ Python in RSS and reconfig latency).
-4. Update `DevDocumentation/ARCHITECTURE.md`, `BUILDING.md`, `docs/`, CHANGELOG.
-
-**Gate:** default-Go release candidate passes full CI (unit, KAT, integration, chart, e2e) three times consecutively; shadow mode shows zero diffs on the entire corpus and soak set.
-
-## 14. Milestone 10 – Port the test harness and test fixtures to Go
-
-Now that product code is Go, retire Python from the test side.
-
-1. **Test services:** port `docker/test-auth/auth.py`, `docker/test-shadow/shadow.py`, `docker/test-stats/stats-test.py` and `stats-web.py` to Go (some may fold into `cmd/kat-server`, which already exists). Update their Dockerfiles; verify with `t_extauth.py`, `t_shadow.py`, `t_stats.py` *before* porting those suites.
-2. **KAT harness (`python/kat`: `harness.py`, `parser.py`, `utils.py`)** → `pkg/katharness`: Node/Test/Query/Result model, manifest generation (YAML), name uniqueness, `abstract_test`, variants, `kat-client` invocation, `expected` & `results` checks, `skip`/`xfail` semantics, kube version-compat helpers, TLS/selfsigned helpers (`tests/selfsigned.py`), `kubeutils`, `manifests.py`, `runutils`, `_forward.py` (port-forward), `utils.py`.
-   * Verification: **manifest-equivalence test** — for every KAT suite, the Go harness generates the same manifest YAML (canonicalised) and `kat-client` query JSON as the Python harness (compare dumps). Then run each ported suite against a cluster.
-3. **KAT suites** (`python/tests/src/tests/kat/t_*.py`, 45 files, ~14k lines): port in batches of related suites, in this order, with each batch verified against a live cluster before the next: (a) `t_basics`, `t_plain`, `t_no_ui*`, `t_hosts`, `t_tls`; (b) mapping/routing suites; (c) auth/ratelimit/logservice/tracing/stats; (d) gRPC/web/bridge/stats, tcpmapping, consul, ingress; (e) remainder. A suite is "ported" only when (i) the Go suite passes, (ii) its generated manifests equal the Python ones, and (iii) a deliberate regression injected into the Go compiler (mutation check, e.g. flip a route match) makes it fail.
-4. **Unit tests (`python/tests/src/tests/unit`)**: any not yet ported in M1–M8 are converted to Go tests next to the code. `test_changelog_update.py` → a Go test or CI script validating `docs/releaseNotes.yml`/CHANGELOG conventions.
-5. **Integration tests** (`python/tests/src/tests/integration`) → Go tests (`test/` or `//go:build integration`), using `pkg/dtest`/`pkg/kates`/`pkg/k8s`; reuse the YAMLs in `integration/manifests/`.
-6. Update `make pytest*`, `make test` targets to run the Go equivalents (keep `make pytest*` aliases temporarily).
-
-**Gate:** Go KAT + integration suites pass with the same set of test names/coverage as baseline (a checklist mapping every Python test function → Go test, maintained in the PR and checked off; no Python test left unmapped or explicitly waived with justification).
-
-## 15. Milestone 11 – Port build/release tooling
-
-| Script | Go replacement | Verification |
+| Item | Go replacement | Verification |
 |---|---|---|
-| `charts/helmify-crds.py` | `tools/src/helmify-crds` (Go, YAML via `sigs.k8s.io/yaml`/`yaml.v3` preserving comments/ordering) | Run on current `crds.yaml`; resulting `charts/emissary-ingress/crds/*.yaml` byte-identical to checked-in; `make test-chart` + `helm template` diff |
-| `make-gorel.py` + `gorel.prologue` | Go generator | Generated `.goreleaser.yml` byte-identical |
-| `tools/src/py-list-deps.py` | Go (`go-licenses`/module graph or direct port) for Python deps — becomes obsolete once no Python deps remain; delete along with `DEPENDENCIES.md` Python sections | `make generate` leaves `DEPENDENCIES.md`/`DEPENDENCY_LICENSES.md` consistent |
-| `releng/lib/*.py` (`gitutil`, `uiutil`, `ansiterm`, `check_artifacts`, `mirror_artifacts`, `start_release_updates`) | Go `tools/src/releng` or shell | Dry-run against a test tag/registry in a sandbox; compare outputs |
+| `docker/test-auth/auth.py` | Go (new `cmd/test-auth`, or fold into `cmd/kat-server` modes); Dockerfile + `generate.mk` certs unchanged | `extauth-*`, `no-ui*`, `header-routing-auth` Chainsaw fixtures pass with the Go image, and request/response behavior is diffed against Python on a recorded request set |
+| `docker/test-stats/*.py` | Go (`stats-test`, `stats-web`) | `statsd`, `dogstatsd`, `circuitbreaker-basic` fixtures pass |
+| `docker/test-shadow/shadow.py` | Go | new G1 `mapping-shadow` fixture passes |
+| `charts/helmify-crds.py` | Go program under `tools/` or `cmd/` | `make charts` output (`charts/emissary-crds`, templated CRDs) **byte-identical**; `ct lint` and `test-images` helm install pass |
+| `make-gorel.py` + `gorel.prologue` | Go generator (or static template if the output has become trivial) | generated `.goreleaser.yaml` byte-identical for amd64/arm64/both; `build-images` still produces the same components |
+| `releng/changelog-consume` | Go (small program in `tools/`) | run over repo history: identical deletions/idempotency; `changelog.yaml` stays green |
+| `python/ambassador.version` | rename to a non-Python path (e.g. `build-output/version` or a `make version` target); update `builder.mk`, `e2e.mk`, `build-images.yaml`, `tools/src/docker-promote.sh` | workflows produce the same image tags/versions |
+| towncrier (external PyPI tool in `changelog.yaml`) | **Decision needed:** keep running it via `uvx`/`pipx` in that single workflow (no Python in repo, no venv), or replace with a Go tool. Default: keep as external tool | `changelog.yaml` green |
 
-**Gate:** `make generate` + `make check-generate` (or the repo's equivalent "generated files up to date" CI job) produce no diff.
+**Gate:** `make generate`, `make charts`, `make .goreleaser.yaml`, `build-images`, `test-images` all green with Python tool scripts removed from the active path.
 
-## 16. Milestone 12 – Remove Python
+## 10. Milestone 10 — Flip the default; shadow-compare
 
-1. Delete `python/` (`ambassador`, `ambassador-diag`, `kat`, `tests`), `entrypoint.sh` Python bits, `pyproject.toml`, `uv.lock`, `.venv` targets (`python-virtual-environment`), `build-aux` Python stages (`builder.mk`, `check.mk`, `generate.mk`, `tools.mk`), Dockerfile Python stages (`docker/emissary/Dockerfile`, `docker/test-*`), `towncrier.toml` if Python-only, Python linters (ruff/mypy) from CI.
-2. Remove the `AMBASSADOR_COMPILER`/`AMBASSADOR_DIAGD` switch and shadow-compare code.
-3. Update docs (`ARCHITECTURE.md` "Diagd" section, `BUILDING.md`, `CONTRIBUTING.md`, `DEPENDENCIES.md`, python README) and `CHANGELOG`/release notes (image size reduction, no behavior change).
-4. Final image check: image contains no Python interpreter (`docker run … which python3` fails); size and startup time recorded.
+1. Make Go diagd the default; keep `AMBASSADOR_DIAGD=python` for **one release** as rollback.
+2. **Shadow compare:** a debug mode where Go diagd also runs the Python compiler on each snapshot and logs any canonical `econf` diff. Enable it across the full Chainsaw run and a soak with scrubbed real-world snapshots contributed by maintainers; zero diffs required.
+3. Performance/memory comparison on the churn fixture and synthetic large snapshots (RSS and reconfig latency ≤ Python).
+4. Update `ARCHITECTURE.md`, `BUILDING.md`, `CONTRIBUTING.md`, release notes (changelog snippet: image size reduction, no behavior change).
 
-**Gate:** clean checkout with Python tooling absent: `make generate`, `make test`, image build, KAT, chart tests, and e2e all pass in CI; `git grep -n '\.py\b\|pytest\|python'` leaves only intentional references.
+**Gate:** three consecutive green full CI runs (lint, gotest, build-charts, build-images, test-images) on the default-Go release candidate; zero shadow diffs.
 
-## 17. Cross-cutting risk register
+## 11. Milestone 11 — Remove Python
+
+1. Delete `python/` (compiler, diagd, remaining tests), `legacy/` (KAT, integration, old releng, py-list-deps), `pyproject.toml`, `.venv`/`uv` targets, `lint/mypy`, `lint/black`, Python stages of `docker/emissary/Dockerfile` and `docker/test-*`, the `uv run` in `gotest`, Python parts of `setup-deps`/`collect-logs` actions, and Python sections of `DEPENDENCIES.md`/`DEPENDENCY_LICENSES.md`; remove `AMBASSADOR_DIAGD` switch and shadow-compare code.
+2. Final image check: no Python interpreter present (`which python3` fails); record image size and startup time.
+
+**Gate:** clean checkout on a runner **without Python/uv** passes `make lint`, `make gotest`, `make charts`, `build-images`, `test-images`, `changelog` workflows; `git grep -nE '\.py\b|pytest|mypy|ruff'` leaves only intentional references.
+
+---
+
+## 12. Risk register
 
 | Risk | Mitigation |
 |---|---|
-| Hidden dict-order / float / int formatting differences in JSON (Python `orjson` vs Go) | Canonicaliser in tests; for runtime output, keep Go ordering deterministic and match Python where Envoy/ambex or users could observe (`diag` JSON order); verify ambex ingestion is order-insensitive or sort identically |
-| Python duck-typing quietly accepts values Go's typed structs reject | Decode into typed structs with a permissive "raw" fallback; negative corpus from real-world configs; fuzz structural mutations of corpus inputs and compare error/no-error outcomes |
-| Error/notice message text is user-visible and asserted by KAT | Treated as part of the API; Stage-1/2 diffs include messages verbatim |
-| Behaviour dependent on Python-specific semantics (regex dialect—`re` vs RE2, `fnmatch`, `str.format`, truthiness, YAML 1.1 booleans via PyYAML vs `yaml.v3`) | Explicit conformance tests for each: regex strings passed through to Envoy are untouched; host-glob/`fnmatch` ported by hand and fuzzed; YAML parsing choice (e.g. `yaml.v2`-style bool/octal handling) validated on corpus |
-| Concurrency (Python GIL + threads in diagd) | Single-writer config worker, immutable IR snapshots, `go test -race` across all packages |
-| Coverage gaps in the corpus | M0 coverage measurement; add inputs until compiler coverage target met; mutation checks on KAT suites in M10 |
-| Large effort in M4/M5 | Split into sub-milestones with independent gates; each can be merged behind the feature switch (not default) so `main` stays releasable |
-| Rollback | Python path remains behind a switch through M9 and one release afterward |
+| E2E fixtures pass but Envoy config subtly differs | Golden Stage-3 diff + `envoy --mode validate`; E2E is a complement, not the oracle |
+| Gap fixtures written against Python encode Python bugs | Review each against Envoy/Emissary docs; mutation-check; known-differences list |
+| JSON ordering/number formatting (`orjson` vs Go) | Canonicaliser in tests; deterministic ordering in Go where observable (diag JSON, ambex input) |
+| Python duck-typing accepts inputs typed Go rejects | Permissive decode with raw fallback; structural-mutation fuzz of corpus comparing error/no-error outcomes |
+| Error/notice text is user-visible | Included verbatim in Stage-1/2 diffs |
+| Python-specific semantics (`re` vs RE2, `fnmatch`, YAML 1.1 booleans, truthiness) | Explicit conformance tests; regexes passed to Envoy left untouched |
+| Concurrency model change (threads → goroutines) | Single-writer config worker, immutable IR snapshots, `-race` everywhere |
+| Corpus coverage gaps | Python coverage ≥ 90% target; mine legacy KAT only for gap analysis |
+| Quarantined tests later turn out to matter | Items stay in `legacy/` until Milestone 11; Milestone 1 coverage CSV is the record of what was deliberately waived |
+| Rollback | Python path kept behind a switch through Milestone 10 and one release after |
 
-## 18. Milestone summary
+## 13. Milestone summary
 
 | # | Milestone | Primary verification |
 |---|---|---|
-| 0 | Baseline, corpus, differ | Reproducible golden outputs; baseline report |
-| 1 | Utilities / resources | Ported unit tests + Python-oracle fuzzing |
-| 2 | Config + fetch | Stage-1 (`aconf`) diff, negative corpus |
-| 3 | IR leaf resources | Partial Stage-2 (IR) diff + unit tests |
-| 4 | IR TLS/Host/Mapping/Listener | Full Stage-2 diff |
-| 5 | Envoy v3 generation | Stage-3 (`envoy.json`) diff + Envoy `--mode validate` |
-| 6 | Cache + compile CLI | Cache transparency / delta equivalence |
-| 7 | Diagnostics + stats | Stage-4 (`diag`) diff |
-| 8 | diagd service | HTTP contract tests + full KAT/integration with Go diagd |
-| 9 | Go by default; shadow mode | Three green CI runs; zero shadow diffs |
-| 10 | Test harness, fixtures, KAT/unit/integration to Go | Manifest equivalence; test-mapping checklist; mutation checks |
-| 11 | Build/release tooling | Byte-identical generated artifacts |
-| 12 | Delete Python | Clean-room CI without Python |
+| 0 | Quarantine unused code; CI baseline | CI results identical after `git mv` |
+| 1 | Close E2E gaps vs KAT (against Python) | New fixtures green ×3 on Python; mutation-checked; coverage map complete |
+| 2 | Golden corpus, differ, fake matrix | Reproducible golden; Python self-diff empty |
+| 3 | Foundations, config, fetch | Stage-1 diff; ported unit tests; oracle fuzz |
+| 4 | IR (4a–4d) | Stage-2 diff; ported unit tests |
+| 5 | Envoy v3 | Stage-3 diff; Envoy validate |
+| 6 | Cache/compile | Cache transparency; benchmarks |
+| 7 | Diagnostics/stats | Stage-4 diff; `pytest.yaml` retired |
+| 8 | diagd | Contract tests; `gotest` with Go diagd; full Chainsaw suite |
+| 9 | Tools & test services | Byte-identical generated artifacts; fixtures green |
+| 10 | Go default; shadow mode | 3 green CI runs; zero diffs |
+| 11 | Delete Python | CI green on Python-free runner |
 
-Milestones 0–7 are mostly library work with offline, deterministic verification; they can proceed in parallel after M0 (e.g. M5 can begin against golden IR JSON before M4 lands, and M7 against golden IR before M5). M8 depends on M1–M7; M10 can start (test services, harness) once M8 is stable. Each merge to `main` must leave the Python path as the default until M9.
+Milestones 0 and 1 are prerequisites for everything. After Milestone 2, Milestones 3–7 form a pipeline that can overlap (e.g., Milestone 5 can start against golden IR JSON before Milestone 4 lands). Milestone 9's test-service ports can start any time after Milestone 1.
