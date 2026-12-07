@@ -43,7 +43,8 @@ Active workflows: `ci.yaml` (orchestrator) → `lint.yaml`, `gotest.yaml`, `pyte
 | Item | Evidence |
 |---|---|
 | **KAT**: `python/kat/*` (harness, parser, utils) and `python/tests/src/tests/kat/*` (≈45 suites, ~14k LoC) | Only run via `make pytest` / `pytest-run-tests`, which no workflow invokes; superseded by `test/e2e` (Chainsaw) |
-| `python/tests/src/tests/integration/*` (`test_bootstrap`, `test_header_case_overrides`, `test_knative`, `test_shadow`, `test_tracing`, `test_watt_scaling`, manifests, `utils.py`) | Same: only `make pytest-integration`; not in CI |
+| **Cluster-dependent** integration tests: `test_watt_scaling.py`, the `install_ambassador` cases of `test_header_case_overrides.py` and `test_knative.py`, plus `integration/{utils,manifests}.py` and `integration/manifests/` | Only via `make pytest-integration`; not in CI |
+| `python/tests/src/tests/integration/*` **offline compiler tests** (`test_bootstrap.py`, `test_tracing.py`, `test_shadow.py`, and the `@compilertest` cases in `test_header_case_overrides.py` / `test_knative.py`) | Not run by CI (`pytest.yaml` covers only `unit/`) but they need no cluster; they are **not** quarantined blindly: Milestone 1 step 3 promotes them into the active compiler test set |
 | Python test support: `tests/{kubeutils,manifests,runutils,selfsigned,utils,_forward}.py` | Used only by KAT/integration |
 | `releng/lib/*.py` (`ansiterm`, `check_artifacts`, `gitutil`, `mirror_artifacts`, `start_release_updates`, `uiutil`) and every `releng/*` script except `changelog-consume` (`00-release-start`, `release-ga-check`, `release-mirror-images`, `release-rc-check`, …, `release.mk`) | Manual release-manager tooling, referenced only by `build-aux/builder.mk` release targets; no workflow calls them |
 | `tools/src/py-list-deps.py` | Declared in `build-aux/tools.mk`, not invoked by any workflow/target |
@@ -93,23 +94,24 @@ Active workflows: `ci.yaml` (orchestrator) → `lint.yaml`, `gotest.yaml`, `pyte
 **Why:** KAT was the broad regression net; Chainsaw fixtures replaced most of it, but not all. Since KAT will be deleted and the port replaces the compiler under E2E, gaps must be filled **while the Python implementation is still the reference**, so each new fixture is proven correct on Python first.
 
 **Method**
-1. Mechanically map every KAT test class and every `integration/test_*.py` case → Chainsaw fixture (script over `legacy/python-kat/` and `test/e2e/fixtures/`; maintained as `DevDocumentation/port-plan-coverage.csv` or a PR checklist). Anything unmapped is a gap; each gap is either (a) new fixture, (b) new Go unit/golden test, or (c) explicitly waived with justification.
+1. Mechanically map every KAT test class and every cluster-dependent `integration/test_*.py` case → Chainsaw fixture (script over `legacy/python-kat/` and `test/e2e/fixtures/`; maintained as `DevDocumentation/port-plan-coverage.csv` or a PR checklist). Anything unmapped is a gap; each gap is either (a) new fixture, (b) new Go unit/golden test, or (c) explicitly waived with justification.
 2. Do the mapping by *behavior*, not name: for each KAT class extract the Ambassador config, the queries and the expected results, and check an equivalent fixture asserts the same observable facts.
+3. **Promote offline integration tests.** `test_bootstrap`, `test_tracing`, `test_shadow` and the `@compilertest` cases of `test_header_case_overrides`/`test_knative` (`test_knative_counters`, `test_testsanity`, `test_headercaseoverrides_*`) only run the compiler on YAML. Before the quarantine move in Milestone 0 is finalized, move them into `python/tests/src/tests/unit/` (so `pytest.yaml` runs them and they join the "ported to Go" list in Milestones 4–5: bootstrap/tracing/shadow/header-case → Milestone 5; Knative counters → Milestone 3), and add their YAML to the golden corpus. Only the cluster-dependent cases are mapped to fixtures.
 
 **Gaps identified in a first pass (confirm with the mechanical mapping):**
 
 | ID | Gap | Legacy source | Remedy |
 |---|---|---|---|
-| G1 | **Shadow/mirroring** has no fixture; `test-shadow` image is built but unused | `t_shadow.py`, `integration/test_shadow.py` | new fixture `mapping-shadow` using `test-shadow` (also validates its Go port) |
+| G1 | **Shadow/mirroring** has no fixture; `test-shadow` image is built but unused | `t_shadow.py` (live); `integration/test_shadow.py` is an offline compiler test, promoted per step 3 | new fixture `mapping-shadow` using `test-shadow` (also validates its Go port) |
 | G2 | **TLS matrix** only partially covered (Host-oriented fixtures + istio secret + signature algorithms exist) | `t_tls.py`: `TLSContextsTest` (SNI/multiple contexts), `TLSContextProtocolMin/MaxVersion`, `TLSContextCipherSuites`, `TLSOriginationSecret`, `TLSInvalidSecret`, `TLSCoalescing`, `TLSInheritFromModule`, `TLSIngressTest`, non-Host `ClientCertificateAuthentication*` | new fixtures: `tls-min-version`, `tls-max-version`, `tls-cipher-suites`, `tls-sni-multiple-contexts`, `tls-invalid-secret`, `tls-coalescing`, `tls-inherit-from-module`, `tls-origination-secret`, `tls-ingress`, `tlscontext-client-cert` |
 | G3 | **Envoy access-log / log-format** options | `t_envoy_logs.py` | new fixtures (`envoy-logs-text`, `-json`, `-path`) asserting log content via pod logs |
 | G4 | **Rate limit** REST/v0/v1 variants (only gRPC, TLS, invalid-protocol present) | `t_ratelimit.py` | new `ratelimit-v1`, `ratelimit-v0` fixtures |
-| G5 | **Ingress**: TLS ingress, Knative | `t_ingress.py` (`TLSIngressTest`), `integration/test_knative.py` | fixture `ingress-tls`; `knative-ingress` (if Knative support remains supported; else document removal) |
-| G6 | **Bootstrap / header-case / HTTP1 options** | `integration/test_bootstrap.py`, `test_header_case_overrides.py` | fixtures `bootstrap-*`, `header-case-overrides` |
+| G5 | **Ingress**: TLS ingress, Knative | `t_ingress.py` (`TLSIngressTest`), `integration/test_knative.py` (cluster case) | fixture `ingress-tls`; `knative-ingress` (if Knative support remains supported; else document removal) |
+| G6 | **Bootstrap / header-case / HTTP1 options** | `test_header_case_overrides.py` (cluster case `test_ambassador_headercaseoverrides`); `test_bootstrap.py` is offline (promoted per step 3) | fixture `header-case-overrides`; bootstrap covered by golden/unit tests, no fixture |
 | G7 | Remaining mapping/option tests (`t_mappingtests_default`, `t_mappingtests_plain`, `t_optiontests`, per-mapping CORS, `HostCRDNo8080`, listener/`t_basics` variants) | respective KAT files | mapped in step 1; add fixtures for any unmapped behavior |
 | G8 | **diagd surface has no E2E at all**: `/ambassador/v0/diag/` (+ `?json`, `?loglevel`, `?mode`), `/ambassador/v0/check_alive`/`check_ready`, `/metrics`, `/ambassador/v0/diag/<source>`, features, snapshot files, ready-after-first-config, bad-config handling (previous config retained, errors surfaced) | `t_basics`/`t_stats`/diag queries in KAT; only `no-ui*` fixtures exist | new `diagd-*` fixtures plus Go **contract tests** (see Milestone 8), recorded against Python |
 | G9 | **Reconfiguration behavior**: incremental updates (add/remove/modify Mapping, Host, Secret, Service) produce correct live traffic changes; large snapshots | `integration/test_watt_scaling.py` | new fixture `reconfig-churn` (apply/modify/delete in sequence with probes) + Go cache-transparency tests (Milestone 6) |
-| G10 | **Tracing integration** variants beyond present fixtures | `integration/test_tracing.py` | mapped in step 1 |
+| G10 | **Tracing integration** variants beyond present fixtures | `integration/test_tracing.py` is offline (promoted per step 3); live tracing covered by existing `tracing-*` fixtures | mapped in step 1 |
 
 For non-traffic-observable behavior (config validation messages, ordering, defaults) E2E is the wrong tool; those gaps are filled by the golden corpus (Milestone 2) and the ported unit tests (Milestones 3–7).
 
