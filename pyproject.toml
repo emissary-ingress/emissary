@@ -55,7 +55,6 @@ runtime = [
 ]
 dev = [
     # Project-Specific
-    "kat==4.*",
     "tests==4.*",
     # Dev Requirements (critical - locked to current versions)
     "mypy==2.4.1",
@@ -105,7 +104,6 @@ python-preference = "only-managed"
 upgrade-package = []  # ref: https://docs.astral.sh/uv/reference/settings/#upgrade-package
 
 [tool.uv.sources]
-kat = { workspace = true }
 tests = { workspace = true }
 ambassador = { workspace = true }
 ambassador-diag = { workspace = true }
@@ -113,7 +111,6 @@ ambassador-diag = { workspace = true }
 
 [tool.uv.workspace]
 members = [
-    "python/kat",
     "python/tests",
     "python/ambassador",
     "python/ambassador-diag",
@@ -214,7 +211,6 @@ preview = false
 indent-width = 4
 line-length = 100
 src = [
-    "python/kat",
     "python/tests",
     "python/ambassador",
     "python/ambassador-diag",
@@ -263,7 +259,6 @@ length-sort = false
 no-sections = false
 order-by-type = true
 known-local-folder = [
-    "kat",
     "tests",
     "ambassador",
     "ambassador_diag",

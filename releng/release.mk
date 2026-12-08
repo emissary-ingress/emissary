@@ -9,7 +9,7 @@
 # human maintainer when work on a new X.Y.0 starts.
 release/start:
 	@[[ "$(START_VERSION)" =~ ^[0-9]+\.[0-9]+\.0$$ ]] || (printf '$(RED)ERROR: START_VERSION must be set to a GA "2.Y.0" value; it is set to "%s"$(END)\n' "$(START_VERSION)"; exit 1)
-	@$(OSS_HOME)/releng/00-release-start --next-version $(START_VERSION)
+	@$(OSS_HOME)/legacy/releng/00-release-start --next-version $(START_VERSION)
 .PHONY: release/start
 
 # `make release/changelog-update CHANGELOG_VERSION=X.Y.Z[-rc.N]` is meant
@@ -36,11 +36,11 @@ release/changelog-consume:
 
 release/ga/create-gh-release:
 	@[[ "$(VERSION)" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$$ ]] || (printf '$(RED)ERROR: VERSION must be set to a GA "v2.Y.Z" value; it is set to "%s"$(END)\n' "$(VERSION)"; exit 1)
-	@$(OSS_HOME)/releng/release-create-github $(patsubst v%,%,$(VERSION))
+	@$(OSS_HOME)/legacy/releng/release-create-github $(patsubst v%,%,$(VERSION))
 .PHONY: release/ga/create-gh-release
 
 release/chart-create-gh-release:
-	$(OSS_HOME)/releng/chart-create-gh-release
+	$(OSS_HOME)/legacy/releng/chart-create-gh-release
 .PHONY: release/chart-create-gh-release
 
 CHART_S3_BUCKET = $(or $(AWS_S3_BUCKET),datawire-static-files)

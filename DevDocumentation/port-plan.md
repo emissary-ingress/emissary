@@ -87,6 +87,13 @@ Active workflows: `ci.yaml` (orchestrator) → `lint.yaml`, `gotest.yaml`, `pyte
 4. Record the baseline: pass/skip lists from `make pytest-unit-tests`, `make gotest`, and a full `test-images` Chainsaw run (per-fixture result and duration). Pre-existing failures/flakes are listed explicitly.
 5. Add a CI job (or script) asserting nothing outside `legacy/` imports from it.
 
+**As executed (branch `flynn/portplan-m0`):**
+- `legacy/` contains `python-kat/` (`kat/`, `tests/kat/`, `tests/_forward.py`, and the Go tool `py-split-tests`), `releng/` (all scripts except `changelog-consume` and `changelog-update` (loaded by `unit/test_changelog_update.py`), plus `lib/`), and `tools/py-list-deps.py`. `legacy/README.md` is added.
+- **Deferred to Milestone 1 step 3:** `python/tests/src/tests/integration/` stays in place because it mixes offline and cluster cases; `test_knative.py` imports `kat.harness` and is un-importable until then. The `pytest`, `pytest-integration*`, `python-integration-test-environment` and `push-pytest-images` make targets stay for the same reason, as do `tests/{utils,kubeutils,manifests,runutils,selfsigned}.py`.
+- Make changes: KAT targets removed from `build-aux/builder.mk`; `release.mk`/`builder.mk` repointed to `legacy/releng/`; `py-list-deps`/`py-split-tests` removed from `tools.mk`; `kat` dependency and workspace member removed from `pyproject.toml`.
+- Isolation check: `make lint/legacy` (in `build-aux/lint.mk`, part of `make lint`).
+- Baseline: `DevDocumentation/port-baseline.md` and `baseline-e2e-amd64.tsv` (199 unit tests; CI run 47397515202; 146/146 fixtures).
+
 **Verification gate:** CI is green with *identical* results to the baseline after the move (unit, gotest, lint, charts, images, e2e). Nothing in the diff changes behavior.
 
 ## 5. Milestone 1 — Close E2E coverage gaps (before any porting)

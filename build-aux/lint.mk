@@ -51,6 +51,21 @@ lint/charts: $(tools/ct)
 	cd charts && $(abspath $(tools/ct)) lint --config=./ct.yaml
 .PHONY: lint/charts
 
+#
+# Legacy isolation
+#
+# legacy/ holds code that no active CI workflow uses (see legacy/README.md).
+# Nothing that CI does run may depend on it.
+
+lint-goals += lint/legacy
+lint/legacy:
+	@if git grep -nE '(^|[^A-Za-z_])(from|import) kat([. ]|$$)|python-kat|legacy/' -- \
+	    python/ambassador python/ambassador-diag python/tests/src/tests/unit \
+	    '.github/workflows/*.yaml' '.github/actions' pyproject.toml; then \
+	  printf '$(RED)ERROR: active code must not reference legacy/ (see legacy/README.md)$(END)\n'; exit 1; \
+	fi
+.PHONY: lint/legacy
+
 #
 # All together now
 
