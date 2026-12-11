@@ -87,6 +87,24 @@ service: beepboop
 
 
 @pytest.mark.compilertest
+@pytest.mark.parametrize("dogstatsd", ["false", "true"])
+@pytest.mark.parametrize(
+    ("configured_port", "expected_port"),
+    [("18126", 18126), ("invalid", 8125), ("0", 8125), ("65536", 8125)],
+)
+def test_statsd_sink_port(monkeypatch, dogstatsd, configured_port, expected_port):
+    monkeypatch.setenv("STATSD_ENABLED", "true")
+    monkeypatch.setenv("DOGSTATSD", dogstatsd)
+    monkeypatch.setenv("STATSD_HOST", "127.0.0.1")
+    monkeypatch.setenv("STATSD_PORT", configured_port)
+
+    econf = _get_envoy_config("").as_dict()
+
+    (sink,) = econf["bootstrap"]["stats_sinks"]
+    assert sink["typed_config"]["address"]["socket_address"]["port_value"] == expected_port
+
+
+@pytest.mark.compilertest
 @httpretty.activate
 def test_statsd_other():
     httpretty.register_uri(httpretty.GET, "other-statsd-sink", body='{"origin": "127.0.0.1"}')

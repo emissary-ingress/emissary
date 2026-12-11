@@ -108,7 +108,7 @@ class V3Bootstrap(dict):
                             "socket_address": {
                                 "protocol": "UDP",
                                 "address": config.ir.statsd["ip"],
-                                "port_value": 8125,
+                                "port_value": config.ir.statsd["port"],
                             }
                         },
                     },
