@@ -297,6 +297,53 @@ class Builder:
 
 
 @pytest.mark.compilertest
+def test_dotted_redirect_names_remain_distinct_on_incremental_reconfigure(tmp_path):
+    cached = Builder(logger, tmp_path, "cache_test_1.yaml")
+    uncached = Builder(logger, tmp_path, "cache_test_1.yaml", enable_cache=False)
+    redirect = """
+apiVersion: getambassador.io/v3alpha1
+kind: Mapping
+metadata:
+  namespace: {namespace}
+  name: {name}
+spec:
+  hostname: "*"
+  prefix: /{prefix}/
+  service: {service}
+  host_redirect: true
+"""
+    first = redirect.format(
+        namespace="default", name="redirect.first", prefix="first", service="first.example.com"
+    )
+    second = redirect.format(
+        namespace="default", name="redirect.second", prefix="second", service="second.example.com"
+    )
+    cross_namespace = redirect.format(
+        namespace="other", name="redirect.first", prefix="other", service="other.example.com"
+    )
+
+    for builder in (cached, uncached):
+        for mapping in (first, second, cross_namespace):
+            builder.apply_yaml_string(mapping)
+        builder.build()
+        builder.apply_yaml_string(
+            redirect.format(
+                namespace="default",
+                name="unrelated",
+                prefix="unrelated",
+                service="unrelated.example.com",
+            )
+        )
+
+    cached.check(
+        "reconfigure with dotted redirect Mappings",
+        cached.build(),
+        uncached.build(),
+        strip_cache_keys=True,
+    )
+
+
+@pytest.mark.compilertest
 def test_circular_link(tmp_path):
     builder = Builder(logger, tmp_path, "cache_test_1.yaml")
     builder.build()

@@ -51,7 +51,9 @@ class MappingFactory:
             ir.logger.debug("IR: MappingFactory checking %s" % repr(config))
 
             # Is this mapping already in the cache?
-            key = IRBaseMapping.make_cache_key(kind, config.name, config.namespace)
+            key = IRBaseMapping.make_cache_key(
+                kind, config.get("__original_name", config.name), config.namespace
+            )
 
             mapping: Optional[IRBaseMapping] = None
             cached_mapping = ir.cache_fetch(key)
