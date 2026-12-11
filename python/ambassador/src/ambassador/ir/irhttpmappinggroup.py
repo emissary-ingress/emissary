@@ -376,6 +376,10 @@ class IRHTTPMappingGroup(IRBaseMappingGroup):
 
             metadata_labels.update(mapping.get("metadata_labels") or {})
 
+        redir = self.host_redirect
+        if redir is not None:
+            metadata_labels.update(redir.get("metadata_labels") or {})
+
         if add_request_headers:
             self.add_request_headers = add_request_headers
         if add_response_headers:
@@ -456,8 +460,6 @@ class IRHTTPMappingGroup(IRBaseMappingGroup):
             shadow.cluster = self.add_cluster_for_mapping(shadow, marker="shadow")
 
         # We don't need a cluster for host_redirect: it's just a name to redirect to.
-
-        redir = self.get("host_redirect", None)
 
         if not redir:
             self.ir.logger.debug(
