@@ -55,7 +55,15 @@ class DiagCluster(dict):
             ("_hmetric", "unknown"),
             ("_hcolor", "orange"),
         ]:
-            if not self.get(key, None):
+            value = self.get(key, None)
+
+            if key == "weight":
+                # A weight of 0 is meaningful, so only replace a missing weight.
+                missing = value is None
+            else:
+                missing = not value
+
+            if missing:
                 self[key] = default
 
         return dict(self)
