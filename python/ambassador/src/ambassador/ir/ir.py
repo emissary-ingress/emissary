@@ -14,6 +14,8 @@
 import hashlib
 import logging
 import os
+import ssl
+from functools import lru_cache
 from ipaddress import ip_address
 from typing import (
     Any,
@@ -169,6 +171,14 @@ class IR:
                 delta_kind = delta["kind"]
                 assert isinstance(delta_kind, str)
 
+                # A TLS policy change also affects unchanged Mappings. Services
+                # and Ingresses can carry those resources as annotations (see
+                # KubernetesSnapshot.PopulateAnnotations), including deletions.
+                if delta_kind in ("Module", "TLSContext", "Secret", "Host", "Service", "Ingress"):
+                    to_invalidate.clear()
+                    invalidate_groups_for.clear()
+                    break
+
                 # Only worry about Mappings and TCPMappings right now.
                 if (delta_kind == "Mapping") or (delta_kind == "TCPMapping"):
                     # XXX C'mon, mypy, is this cast really necessary?
@@ -240,6 +250,10 @@ class IR:
             "file_checker",
             file_checker if file_checker is not None else os.path.isfile,
         )
+
+        # Check each distinct trust store once per snapshot. Tests and offline
+        # compilers can provide a file checker for their virtual file system.
+        self.check_ca_file = lru_cache(maxsize=None)(file_checker or self._check_ca_file)
 
         # The secret_handler is _required_.
         self.secret_handler = secret_handler
@@ -680,6 +694,15 @@ class IR:
     def has_tls_context(self, name: str) -> bool:
         return bool(self.get_tls_context(name))
 
+    @staticmethod
+    def _check_ca_file(path: str) -> bool:
+        try:
+            store = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            store.load_verify_locations(cafile=path)
+            return store.cert_store_stats()["x509"] > 0
+        except (OSError, ValueError):
+            return False
+
     def get_tls_context(self, name: str) -> Optional[IRTLSContext]:
         return self.tls_contexts.get(name, None)
 
@@ -1052,7 +1075,7 @@ class IR:
             else:
                 cluster_routing_envoy_rr_count += 1
 
-            if cluster.get("tls_context", None):
+            if cluster.get("tls_context") or cluster.get("upstream_tls_identity"):
                 using_tls = True
                 cluster_tls_count += 1
 

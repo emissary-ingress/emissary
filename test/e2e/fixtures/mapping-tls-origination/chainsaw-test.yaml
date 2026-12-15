@@ -1,8 +1,4 @@
 ---
-# Port of KAT's tests/kat/t_mappingtests_plain.py::TLSOrigination.
-#
-# `shared`. kat-server serves TLS on 8443 with its own baked-in cert, so no
-# Secret is needed.
 apiVersion: chainsaw.kyverno.io/v1alpha1
 kind: Test
 metadata:
@@ -11,13 +7,44 @@ metadata:
   name: mapping-tls-origination
 spec:
   steps:
-    - name: apply-and-probe
+    - name: create the backend identity and its public CA
+      try:
+        - script:
+            content: |
+              set -eu
+              dir=$(mktemp -d)
+              trap 'rm -rf "$dir"' EXIT
+              dns="mapping-tls-origination.$NAMESPACE"
+              openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=fixture-ca \
+                -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
+                -keyout "$dir/ca.key" -out "$dir/ca.crt" 2>/dev/null
+              openssl req -new -newkey rsa:2048 -nodes -subj /CN=fixture-backend \
+                -keyout "$dir/server.key" -out "$dir/server.csr" 2>/dev/null
+              printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' \
+                'extendedKeyUsage=serverAuth' "subjectAltName=DNS:$dns" > "$dir/server.ext"
+              openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
+                -CAcreateserial -days 2 -extfile "$dir/server.ext" -out "$dir/server.crt" 2>/dev/null
+              kubectl create secret tls mapping-tls-backend -n "$NAMESPACE" \
+                --cert="$dir/server.crt" --key="$dir/server.key"
+              kubectl create secret generic mapping-tls-ca -n "$NAMESPACE" --from-file=tls.crt="$dir/ca.crt"
+
+    - name: verify the same backend under each route's trust policy
       try:
         - apply:
             file: manifests.yaml
         - script:
             timeout: 2m
             content: |
+              set -eu
               ../../probe.sh queries.json \
-                'reached the backend'  '.[0].result.status == 200 and .[0].result.json.backend == "mapping-tls-origination"' \
-                'origination used TLS' '.[0].result.json.request.tls.enabled == true'
+                'trusted backend received the request' '.[0].result.status == 200 and .[0].result.json.backend == "mapping-tls-origination"' \
+                'SNI identifies the backend' '.[0].result.json.request.tls["server-name"] == ("mapping-tls-origination." + env.NAMESPACE)' \
+                'trusted chain with wrong DNS name rejected' '.[1].result.status == 503' \
+                'matching DNS name with unknown CA rejected' '.[2].result.status == 503'
+
+              logs=$(kubectl logs -n "$NAMESPACE" deploy/mapping-tls-origination)
+              echo "$logs" | grep -q 'received body: trusted-route'
+              if echo "$logs" | grep -q 'received body: blocked-route'; then
+                echo 'An unauthenticated route delivered its request body' >&2
+                exit 1
+              fi

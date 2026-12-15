@@ -1,5 +1,5 @@
 import base64
-import logging
+import copy
 from typing import TYPE_CHECKING, ClassVar, Dict, List, Optional
 
 from ..config import Config
@@ -183,21 +183,6 @@ class IRTLSContext(IRResource):
             self.ir.logger.debug("IRTLSContext skipping resolution of null context")
             return True
 
-        # is_valid determines if the TLS context is valid
-        is_valid = False
-
-        # If redirect_cleartext_from or alpn_protocols is specified, the TLS Context is
-        # valid anyway, even if secret config is invalid
-        if self.get("redirect_cleartext_from", False) or self.get("alpn_protocols", False):
-            is_valid = True
-
-        # If we don't have secret info, it's worth posting an error.
-        if not self.secret_info:
-            self.post_error(
-                "TLSContext %s has no certificate information at all?" % self.name,
-                log_level=logging.DEBUG,
-            )
-
         self.ir.logger.debug("resolve_secrets working on: %s" % self.as_json())
 
         # OK. Do we have a secret name?
@@ -268,18 +253,18 @@ class IRTLSContext(IRResource):
                 )
                 self.secret_info["crl_file"] = crls.user_path
 
-        # OK. Repeat for the ca_secret_name.
+        # An explicitly empty CA source must not fall through to system trust.
+        for key in ("ca_secret", "cacert_chain_file"):
+            if key in self.secret_info and not self.secret_info[key]:
+                self.post_error(f"TLSContext {self.name} has an empty {key}")
+                return False
+
+        # A client can authenticate its peer without presenting a certificate.
+        # The path checks below still require a certificate and key for hosts
+        # using this context for downstream termination.
         ca_secret_name = self.secret_info.get("ca_secret")
 
         if ca_secret_name:
-            if not self.secret_info.get("cert_chain_file"):
-                # DUPLICATED BELOW: This is an error: validation without termination isn't meaningful.
-                # (This is duplicated for the case where they gave a validation path.)
-                self.post_error(
-                    "TLSContext %s cannot validate client certs without TLS termination" % self.name
-                )
-                return False
-
             # They gave a secret name for the validation cert. Try loading it.
             ss = self.resolve_secret(ca_secret_name)
 
@@ -287,9 +272,8 @@ class IRTLSContext(IRResource):
                 "resolve_secrets: IR returned secret %s as %s" % (ca_secret_name, ss)
             )
 
-            if not ss:
-                # This is definitively an error: they mentioned a secret, it can't be loaded,
-                # give up.
+            if not ss.cert_path:
+                # The named CA must contain a certificate.
                 self.post_error(
                     "TLSContext %s found no validation certificate in %s" % (self.name, ss.name)
                 )
@@ -309,22 +293,10 @@ class IRTLSContext(IRResource):
 
                         # cert_required is at toplevel, _not_ in secret_info!
                         self["cert_required"] = decoded
-        else:
-            # No secret is named; did they provide a file location instead?
-            if self.secret_info.get("cacert_chain_file") and not self.secret_info.get(
-                "cert_chain_file"
-            ):
-                # DUPLICATED ABOVE: This is an error: validation without termination isn't meaningful.
-                # (This is duplicated for the case where they gave a validation secret.)
-                self.post_error(
-                    "TLSContext %s cannot validate client certs without TLS termination" % self.name
-                )
-                return False
-
-        # If the secret has been invalidated above, then we do not need to check for paths down under.
-        # We can return whether the TLS Context is valid or not.
+        # ALPN and redirect settings cannot compensate for a missing CA,
+        # client keypair or CRL that this context explicitly requested.
         if not secret_valid:
-            return is_valid
+            return False
 
         # OK. Check paths.
         errors = 0
@@ -375,8 +347,21 @@ class IRTLSContext(IRResource):
             return None
 
     def set_secret_name(self, secret_name: str) -> None:
-        # Set the name of the Secret we're based on.
+        # A Host may supply its serving certificate to a named TLSContext.
+        # Preserve the independently configured client credentials and trust
+        # roots for Mappings referencing the same context.
+        origination = copy.copy(self)
+        origination.secret_info = self.secret_info.copy()
+        origination.pop("hosts", None)
+        self._unresolved_origination = origination
         self.secret_info["secret"] = secret_name
+
+    def for_origination(self) -> Optional["IRTLSContext"]:
+        # Resolve the original policy only when a Mapping actually uses it.
+        original = self.pop("_unresolved_origination", None)
+        if original is not None:
+            self.origination_context = original if original.resolve() and original else None
+        return self.get("origination_context", self)
 
     @classmethod
     def null_context(cls, ir: "IR") -> "IRTLSContext":

@@ -131,6 +131,7 @@ class IRAmbassador(IRResource):
             envoy_log_format=None,
             envoy_validation_timeout=IRAmbassador.default_validation_timeout,
             enable_ipv4=True,
+            verify_upstream_tls=True,
             listener_idle_timeout_ms=None,
             liveness_probe={"enabled": True},
             readiness_probe={"enabled": True},
@@ -208,6 +209,12 @@ class IRAmbassador(IRResource):
                 if key in amod:
                     # Override the default here.
                     self[key] = amod[key]
+
+            if "verify_upstream_tls" in amod:
+                if isinstance(amod["verify_upstream_tls"], bool):
+                    self.verify_upstream_tls = amod["verify_upstream_tls"]
+                else:
+                    ir.post_error("verify_upstream_tls must be a boolean", resource=self)
 
             # If we have an envoy_validation_timeout...
             if "envoy_validation_timeout" in amod:
