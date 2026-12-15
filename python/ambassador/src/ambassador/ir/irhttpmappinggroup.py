@@ -283,6 +283,7 @@ class IRHTTPMappingGroup(IRBaseMappingGroup):
                 service=mapping.service,
                 resolver=mapping.resolver,
                 ctx_name=mapping.get("tls", None),
+                http_mapping=True,
                 dns_type=mapping.get("dns_type", "strict_dns"),
                 health_checks=mapping.get("health_checks", None),
                 host_rewrite=mapping.get("host_rewrite", False),

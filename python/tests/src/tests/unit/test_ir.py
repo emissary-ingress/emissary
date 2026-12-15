@@ -143,3 +143,15 @@ class TestIR:
         # we had both a cache and at least one delta to consider.
         if has_cache and deltas:
             cache.dump.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "kind", ["Secret", "TLSContext", "Module", "Host", "Service", "Ingress"]
+    )
+    def test_mixed_mapping_and_tls_policy_changes_reset_cache(self, kind):
+        # TLS policy may be defined directly or in a Kubernetes annotation.
+        fetcher = MagicMock()
+        fetcher.deltas = [
+            {"kind": "Mapping", "metadata": {"name": "unrelated", "namespace": "default"}},
+            {"kind": kind, "metadata": {"name": "upstream-trust", "namespace": "default"}},
+        ]
+        assert IR.check_deltas(logger, fetcher, MagicMock()) == ("complete", True, [])

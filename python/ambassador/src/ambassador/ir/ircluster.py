@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License
 
+import hashlib
 import re
 import urllib.parse
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from ipaddress import ip_address
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 from typing import cast as typecast
 
 from ..config import Config
@@ -66,6 +68,7 @@ class IRCluster(IRResource):
         rkey: str = "-override-",
         kind: str = "IRCluster",
         apiVersion: str = "getambassador.io/v0",  # Not a typo! See below.
+        http_mapping: bool = False,
         **kwargs,
     ) -> None:
         # Step one: look at the service and such and figure out a cluster name
@@ -79,9 +82,8 @@ class IRCluster(IRResource):
         # - Else, if we have a context (either a string that names a valid context,
         #   or the boolean value True), it will originate TLS.
         #
-        # After figuring that out, if we have a context which is a string value,
-        # we try to use that context name to look up certs to use. If we can't
-        # find any, we won't send any originating cert.
+        # HTTP Mappings with an unresolved TLSContext retain their route but
+        # cannot forward any traffic.
         #
         # Finally, if no port is present in the service already, we force port 443
         # if we're originating TLS, 80 if not.
@@ -112,20 +114,16 @@ class IRCluster(IRResource):
             if named_resolver and named_resolver.kind != "KubernetesServiceResolver":
                 name_fields.append(resolver)
 
-        # If we have a ctx_name, does it match a real context?
-        if ctx_name:
-            if ctx_name is True:
-                ir.logger.debug("using null context")
-                ctx = IRTLSContext.null_context(ir=ir)
-            else:
-                ir.logger.debug("seeking named context %s" % ctx_name)
-                ctx = ir.get_tls_context(typecast(str, ctx_name))
-
+        verify_mapping = http_mapping and ir.ambassador_module.verify_upstream_tls
+        named_context = isinstance(ctx_name, str) and bool(ctx_name)
+        if named_context:
+            ctx = ir.get_tls_context(typecast(str, ctx_name))
+            if ctx and http_mapping:
+                ctx = ctx.for_origination()
             if not ctx:
-                ir.logger.debug("no named context %s" % ctx_name)
-                errors.append("Originate-TLS context %s is not defined" % ctx_name)
-            else:
-                ir.logger.debug("found context %s" % ctx)
+                errors.append(f"Originate-TLS context {ctx_name} is not defined")
+        elif ctx_name is True and not verify_mapping:
+            ctx = IRTLSContext.null_context(ir=ir)
 
         # TODO: lots of duplication of here, need to replace with broken down functions
 
@@ -138,7 +136,7 @@ class IRCluster(IRResource):
         elif allow_scheme and service.lower().startswith("http://"):
             service = service[len("http://") :]
 
-            if ctx:
+            if ctx or ctx_name is True:
                 errors.append(
                     "Originate-TLS context %s being used even though service %s lists HTTP"
                     % (ctx_name, service)
@@ -148,11 +146,12 @@ class IRCluster(IRResource):
             else:
                 originate_tls = False
 
-        elif ctx:
+        elif ctx or ctx_name is True:
             # No scheme (or schemes are ignored), but we have a context.
             originate_tls = True
             name_fields.append("otls")
-            name_fields.append(ctx.name)
+            if ctx:
+                name_fields.append(ctx.name)
 
         if "://" in service:
             # WTF is this?
@@ -217,6 +216,39 @@ class IRCluster(IRResource):
             self.ignore_cluster = True
             port = 0
 
+        # A Mapping that requested a TLSContext must never become a plaintext or
+        # unverified route when its context cannot be resolved.
+        tls_error = http_mapping and named_context and not ctx
+        verify_tls = verify_mapping and originate_tls
+        peer_name = None
+        peer_type = None
+        ca_file = None
+        if verify_tls:
+            # SNI may identify a certificate issued for a different name from
+            # the discovery address. HTTP host rewrites are independent of TLS.
+            identity = ctx.get("sni", hostname) if ctx else hostname
+            try:
+                peer_type, peer_name = self._tls_identity(identity)
+            except ValueError as exc:
+                errors.append(str(exc))
+                tls_error = True
+
+            ca_file = (
+                ctx.secret_info.get("cacert_chain_file") if ctx else None
+            ) or "/etc/ssl/certs/ca-certificates.crt"
+            if not ir.check_ca_file(ca_file):
+                errors.append(f"could not load upstream TLS CA bundle {ca_file!r}")
+                tls_error = True
+
+        if http_mapping and (verify_tls or named_context):
+            # Sanitizing a service or context for the cluster name loses the
+            # distinction between e.g. a.b and a-b. Preserve the actual policy
+            # identity so two different peers cannot share a connection pool.
+            mode = "verify" if verify_tls else "legacy"
+            context_name = ctx_name if isinstance(ctx_name, str) else ""
+            policy = "\0".join((mode, hostname, context_name, peer_name or "", namespace))
+            name_fields.append(hashlib.sha256(policy.encode()).hexdigest()[:24])
+
         # If the port is unset, fix it up.
         if not port:
             port = 443 if originate_tls else 80
@@ -224,7 +256,8 @@ class IRCluster(IRResource):
         # Rebuild the URL with the 'tcp' scheme and our changed info.
         # (Yes, really, TCP. Envoy uses the TLS context to determine whether to originate
         # TLS. Kind of odd, but there we go.)
-        url = "tcp://%s:%d" % (hostname, port)
+        url_host = f"[{hostname}]" if ":" in hostname else hostname
+        url = f"tcp://{url_host}:{port}"
 
         # Is there a circuit breaker involved here?
         if circuit_breakers:
@@ -334,10 +367,17 @@ class IRCluster(IRResource):
         if host_rewrite:
             new_args["host_rewrite"] = host_rewrite
 
+        if tls_error:
+            new_args["upstream_tls_error"] = True
+        elif verify_tls:
+            new_args["upstream_tls_identity"] = peer_name
+            new_args["upstream_tls_san_type"] = peer_type
+            new_args["upstream_tls_ca"] = ca_file
+
         if originate_tls:
             if ctx:
                 new_args["tls_context"] = typecast(IRTLSContext, ctx)
-            else:
+            elif not verify_tls:
                 new_args["tls_context"] = IRTLSContext.null_context(ir=ir)
 
         if rkey == "-override-":
@@ -387,6 +427,21 @@ class IRCluster(IRResource):
         if "health_checks" in self:
             self.health_checks = IRHealthChecks(ir, aconf, self.get("health_checks", None))
         return True
+
+    @staticmethod
+    def _tls_identity(value: Any) -> Tuple[str, str]:
+        if isinstance(value, str):
+            name = value.removesuffix(".").lower()
+            # Scope identifiers are routing information, never certificate identities.
+            if "%" not in name:
+                try:
+                    return "IP_ADDRESS", str(ip_address(name))
+                except ValueError:
+                    pass
+                label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+                if len(name) <= 253 and all(re.fullmatch(label, part) for part in name.split(".")):
+                    return "DNS", name
+        raise ValueError(f"invalid upstream TLS identity {value!r}")
 
     def endpoints_required(self, load_balancer) -> bool:
         required = False

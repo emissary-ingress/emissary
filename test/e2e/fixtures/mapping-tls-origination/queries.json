@@ -1,6 +1,17 @@
 [
   {
-    "url": "/mapping-tls-origination/",
-    "method": "GET"
+    "url": "/mapping-tls-origination/trusted/",
+    "method": "POST",
+    "body": "dHJ1c3RlZC1yb3V0ZQ=="
+  },
+  {
+    "url": "/mapping-tls-origination/wrong-name/",
+    "method": "POST",
+    "body": "YmxvY2tlZC1yb3V0ZS13cm9uZy1uYW1l"
+  },
+  {
+    "url": "/mapping-tls-origination/unknown-ca/",
+    "method": "POST",
+    "body": "YmxvY2tlZC1yb3V0ZS11bmtub3duLWNh"
   }
 ]
