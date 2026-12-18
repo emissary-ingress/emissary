@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import List, Optional
 
 import pytest
@@ -8,6 +9,8 @@ import yaml
 from ambassador import IR
 from ambassador.config import Config
 from ambassador.envoy import EnvoyConfig
+from ambassador.envoy.v3.v3listener import V3Listener
+from ambassador.envoy.v3.v3ready import V3Ready
 from ambassador.fetch import ResourceFetcher
 from ambassador.utils import EmptySecretHandler
 from tests.utils import Compile, default_http3_listener_manifest, econf_compile, logger
@@ -398,3 +401,56 @@ spec:
             _cleanse_secrets(listeners)
 
             assert expListeners == listeners
+
+
+class _ModuleConfig(SimpleNamespace):
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+
+def _default_access_log(log_type: str, ready: bool) -> list:
+    ambassador_module = _ModuleConfig(
+        envoy_log_type=log_type,
+        envoy_log_path="/tmp/access.log",
+        envoy_log_format=None,
+    )
+    config = SimpleNamespace(
+        ir=SimpleNamespace(
+            ambassador_module=ambassador_module,
+            log_services={},
+            tracing=None,
+        )
+    )
+
+    if ready:
+        return V3Ready.access_log(config)
+
+    listener = SimpleNamespace(config=config, _log_debug=False)
+    return V3Listener.access_log(listener)
+
+
+@pytest.mark.compilertest
+@pytest.mark.parametrize(
+    "ready", [False, True], ids=["http-listener", "ready-listener"]
+)
+@pytest.mark.parametrize(
+    "log_type,format_key",
+    [
+        ("text", None),
+        ("json", "json_format"),
+        ("typed_json", "typed_json_format"),
+    ],
+)
+def test_default_access_log_omits_query_string(log_type, format_key, ready):
+    """Query-string values must not be written by the built-in access log formats."""
+    access_log = _default_access_log(log_type, ready)
+    assert len(access_log) == 1
+
+    typed_config = access_log[0]["typed_config"]
+    if format_key is None:
+        log_format = typed_config["log_format"]["text_format_source"]["inline_string"]
+        assert "%REQ(:METHOD)% %PATH(NQ:ORIG_OR_PATH)% %PROTOCOL%" in log_format
+    else:
+        assert typed_config[format_key]["path"] == "%PATH(NQ:ORIG_OR_PATH)%"
+
+    assert "X-ENVOY-ORIGINAL-PATH" not in str(access_log)

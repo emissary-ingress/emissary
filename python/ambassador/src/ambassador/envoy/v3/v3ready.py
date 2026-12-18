@@ -114,7 +114,7 @@ class V3Ready(dict):
                 log_format = {
                     "start_time": "%START_TIME%",
                     "method": "%REQ(:METHOD)%",
-                    "path": "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%",
+                    "path": "%PATH(NQ:ORIG_OR_PATH)%",
                     "protocol": "%PROTOCOL%",
                     "response_code": "%RESPONSE_CODE%",
                     "response_flags": "%RESPONSE_FLAGS%",
@@ -157,7 +157,7 @@ class V3Ready(dict):
                 log_format = {
                     "start_time": "%START_TIME%",
                     "method": "%REQ(:METHOD)%",
-                    "path": "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%",
+                    "path": "%PATH(NQ:ORIG_OR_PATH)%",
                     "protocol": "%PROTOCOL%",
                     "response_code": "%RESPONSE_CODE%",
                     "response_flags": "%RESPONSE_FLAGS%",
@@ -199,7 +199,7 @@ class V3Ready(dict):
             log_format = config.ir.ambassador_module.get("envoy_log_format", None)
 
             if not log_format:
-                log_format = 'ACCESS [%START_TIME%] "%REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH)% %PROTOCOL%" %RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_RECEIVED% %BYTES_SENT% %DURATION% %RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)% "%REQ(X-FORWARDED-FOR)%" "%REQ(USER-AGENT)%" "%REQ(X-REQUEST-ID)%" "%REQ(:AUTHORITY)%" "%UPSTREAM_HOST%"'
+                log_format = 'ACCESS [%START_TIME%] "%REQ(:METHOD)% %PATH(NQ:ORIG_OR_PATH)% %PROTOCOL%" %RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_RECEIVED% %BYTES_SENT% %DURATION% %RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)% "%REQ(X-FORWARDED-FOR)%" "%REQ(USER-AGENT)%" "%REQ(X-REQUEST-ID)%" "%REQ(:AUTHORITY)%" "%UPSTREAM_HOST%"'
 
             access_log.append(
                 {
