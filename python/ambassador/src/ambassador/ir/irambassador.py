@@ -244,6 +244,18 @@ class IRAmbassador(IRResource):
                 if not cur.get("service", None):
                     cur["service"] = diag_service
 
+        # Gzip must precede protocol-translation and response-transforming filters
+        # in Envoy's http_filters list: Envoy runs response filters in reverse
+        # order, so gzip runs last on the response path and sees the final
+        # Content-Type and body (e.g. after grpc_web translation and trailer framing).
+        if amod and ("gzip" in amod):
+            self.gzip = IRGzip(ir=ir, aconf=aconf, location=self.location, **amod.gzip)
+
+            if self.gzip:
+                ir.save_filter(self.gzip)
+            else:
+                return False
+
         if amod and ("enable_grpc_http11_bridge" in amod):
             self.grpc_http11_bridge = IRFilter(
                 ir=ir,
@@ -297,15 +309,6 @@ class IRAmbassador(IRResource):
             )
             self.lua_scripts.sourced_by(amod)
             ir.save_filter(self.lua_scripts)
-
-        # Gzip.
-        if amod and ("gzip" in amod):
-            self.gzip = IRGzip(ir=ir, aconf=aconf, location=self.location, **amod.gzip)
-
-            if self.gzip:
-                ir.save_filter(self.gzip)
-            else:
-                return False
 
         # Buffer.
         if amod and ("buffer" in amod):
