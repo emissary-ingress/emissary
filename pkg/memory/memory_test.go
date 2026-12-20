@@ -3,10 +3,13 @@ package memory
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/datawire/dlib/dlog"
 )
@@ -164,7 +167,7 @@ func TestParseMemoryStat(t *testing.T) {
 cache 175247360
 rss 403296256
 rss_huge 65011712
-shmem 0
+shmem 4096
 mapped_file 93401088
 dirty 0
 writeback 0
@@ -201,7 +204,85 @@ total_unevictable 0
 	result, err := parseMemoryStat(contents)
 	assert.NoError(err)
 	assert.Equal(uint64(403296256), result.Rss)
-	assert.Equal(uint64(175247360), result.Cache)
 	assert.Equal(uint64(1), result.Swap)
-	assert.Equal(uint64(222568448), result.InactiveFile)
+	assert.Equal(uint64(4096), result.Shmem)
+
+	// Neither the cache nor the active_file/inactive_file numbers count as used.
+	assert.Equal(memory(403296256+1+4096), result.used())
+}
+
+func TestReadCgroupUsage(t *testing.T) {
+	const (
+		v1Stat = "cache 5000\nrss 1000\nshmem 30\nswap 200\ninactive_file 100\nactive_file 4870\n"
+		v2Stat = "anon 1000\nfile 5000\nshmem 30\nswapcached 7\ninactive_file 100\nactive_file 4870\n"
+	)
+
+	testcases := map[string]struct {
+		files map[string]string
+		usage memory
+		limit memory
+	}{
+		"v1": {
+			files: map[string]string{
+				"memory/memory.limit_in_bytes": "4000\n",
+				"memory/memory.stat":           v1Stat,
+			},
+			usage: 1230,
+			limit: 4000,
+		},
+		"v2": {
+			files: map[string]string{
+				"memory.max":          "4000\n",
+				"memory.stat":         v2Stat,
+				"memory.swap.current": "200\n",
+			},
+			usage: 1230,
+			limit: 4000,
+		},
+		"v2 without swap accounting": {
+			files: map[string]string{
+				"memory.max":  "4000\n",
+				"memory.stat": v2Stat,
+			},
+			usage: 1030,
+			limit: 4000,
+		},
+		"v2 without a limit": {
+			files: map[string]string{
+				"memory.max":          "max\n",
+				"memory.stat":         v2Stat,
+				"memory.swap.current": "0\n",
+			},
+			usage: 1030,
+			limit: unlimited,
+		},
+		"v1 memory controller with v2 also mounted": {
+			files: map[string]string{
+				"memory/memory.limit_in_bytes": "4000\n",
+				"memory/memory.stat":           v1Stat,
+				"cgroup.controllers":           "\n",
+			},
+			usage: 1230,
+			limit: 4000,
+		},
+		"no memory controller": {
+			usage: 0,
+			limit: unlimited,
+		},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			for fname, content := range tc.files {
+				fpath := filepath.Join(root, fname)
+				require.NoError(t, os.MkdirAll(filepath.Dir(fpath), 0o755))
+				require.NoError(t, os.WriteFile(fpath, []byte(content), 0o644))
+			}
+
+			usage, limit := readCgroupUsage(dlog.NewTestContext(t, true), root)
+			assert.Equal(t, tc.usage, usage)
+			assert.Equal(t, tc.limit, limit)
+		})
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"io/ioutil"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -235,48 +236,72 @@ func GetCmdline(ctx context.Context, pid int) []string {
 
 // Helper to read the usage and limit for the cgroup.
 func readUsage(ctx context.Context) (memory, memory) {
-	limit, err := readMemory("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-	if err != nil {
-		if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) {
-			// Don't complain if we don't have permission or the info doesn't exist.
-			return 0, unlimited
-		}
-		dlog.Errorf(ctx, "couldn't access memory limit: %v", err)
-		return 0, unlimited
-	}
-
-	stats, err := readMemoryStat("/sys/fs/cgroup/memory/memory.stat")
-	if err != nil {
-		if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) {
-			// Don't complain if we don't have permission or the info doesn't exist.
-			return 0, limit
-		}
-		dlog.Errorf(ctx, "couldn't access memory usage: %v", err)
-		return 0, limit
-	}
-
-	// We calculate memory usage according to the OOMKiller as (rss + cache + swap) - inactive_file.
-	// This is substantiated by this article[1] which claims we need to track container_memory_working_set_bytes.
-	// According to this stack overflow[2], container_memory_working_set_bytes is "total usage" - "inactive file".
-	// Best as I can tell from the cgroup docs[3], "total usage" is computed from memory.stat by
-	// adding (rss + cache + swap), and "inactive file" is just the inactive_file field.
-	//
-	// [1]: https://faun.pub/how-much-is-too-much-the-linux-oomkiller-and-used-memory-d32186f29c9d
-	// [2]: https://stackoverflow.com/questions/65428558/what-is-the-difference-between-container-memory-working-set-bytes-and-contain
-	// [3]: https://www.kernel.org/doc/Documentation/cgroup-v1/memory.txt
-
-	totalUsage := stats.Rss + stats.Cache + stats.Swap
-	OOMUsage := totalUsage - stats.InactiveFile
-	return memory(OOMUsage), limit
+	return readCgroupUsage(ctx, "/sys/fs/cgroup")
 }
 
-// Read an int64 from a file and convert it to memory.
+// The readCgroupUsage helper reads the usage and limit from the cgroup filesystem mounted at root.
+// A node can have both cgroup versions mounted, but the memory controller only ever belongs to one
+// of them, so v2 is used only if the v1 memory controller isn't there.
+func readCgroupUsage(ctx context.Context, root string) (memory, memory) {
+	usage, limit, err := readUsageV1(filepath.Join(root, "memory"))
+	if errors.Is(err, os.ErrNotExist) {
+		usage, limit, err = readUsageV2(root)
+	}
+	// Don't complain if we don't have permission or the info doesn't exist.
+	if err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, os.ErrNotExist) {
+		dlog.Errorf(ctx, "couldn't access memory usage: %v", err)
+	}
+	return usage, limit
+}
+
+// The readUsageV1 helper reads the usage and limit from a cgroup v1 memory controller directory.
+func readUsageV1(dir string) (memory, memory, error) {
+	limit, err := readMemory(filepath.Join(dir, "memory.limit_in_bytes"))
+	if err != nil {
+		return 0, unlimited, err
+	}
+
+	stats, err := readMemoryStat(filepath.Join(dir, "memory.stat"))
+	if err != nil {
+		return 0, limit, err
+	}
+
+	return stats.used(), limit, nil
+}
+
+// The readUsageV2 helper reads the usage and limit from a cgroup v2 directory.
+func readUsageV2(dir string) (memory, memory, error) {
+	limit, err := readMemory(filepath.Join(dir, "memory.max"))
+	if err != nil {
+		return 0, unlimited, err
+	}
+
+	stats, err := readMemoryStat(filepath.Join(dir, "memory.stat"))
+	if err != nil {
+		return 0, limit, err
+	}
+
+	// Swap usage isn't in the v2 memory.stat, and its file is missing if swap accounting is off.
+	swap, err := readMemory(filepath.Join(dir, "memory.swap.current"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return stats.used(), limit, err
+	}
+	stats.Swap = uint64(swap)
+
+	return stats.used(), limit, nil
+}
+
+// Read an int64 from a file and convert it to memory. The value "max" is how cgroup v2 spells
+// unlimited.
 func readMemory(fpath string) (memory, error) {
 	contentAsB, err := os.ReadFile(fpath)
 	if err != nil {
 		return 0, err
 	}
 	contentAsStr := strings.TrimSuffix(string(contentAsB), "\n")
+	if contentAsStr == "max" {
+		return unlimited, nil
+	}
 	m, err := strconv.ParseInt(contentAsStr, 10, 64)
 	return memory(m), err
 }
@@ -334,10 +359,17 @@ func readPerProcess(ctx context.Context) map[int]*ProcessUsage {
 }
 
 type memoryStat struct {
-	Rss          uint64 // rss field
-	Cache        uint64 // cache field
-	Swap         uint64 // swap field
-	InactiveFile uint64 // inactive_file field
+	Rss   uint64 // rss field (v1) or anon field (v2)
+	Swap  uint64 // swap field (v1 only)
+	Shmem uint64 // shmem field
+}
+
+// The used method returns the memory that the kernel can't reclaim just by dropping page cache. File
+// cache is left out because the kernel evicts it before resorting to the OOMKiller, so it says
+// nothing about how close we are to the limit. The exception is shmem (tmpfs and shared memory),
+// which the kernel accounts as cache but can't drop.
+func (s memoryStat) used() memory {
+	return memory(s.Rss + s.Swap + s.Shmem)
 }
 
 func readMemoryStat(fpath string) (memoryStat, error) {
@@ -365,14 +397,12 @@ func parseMemoryStat(content string) (memoryStat, error) {
 		}
 
 		switch parts[0] {
-		case "rss":
+		case "rss", "anon":
 			result.Rss = n
 		case "swap":
 			result.Swap = n
-		case "cache":
-			result.Cache = n
-		case "inactive_file":
-			result.InactiveFile = n
+		case "shmem":
+			result.Shmem = n
 		}
 	}
 	return result, nil
