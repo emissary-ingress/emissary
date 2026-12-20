@@ -255,19 +255,7 @@ func readUsage(ctx context.Context) (memory, memory) {
 		return 0, limit
 	}
 
-	// We calculate memory usage according to the OOMKiller as (rss + cache + swap) - inactive_file.
-	// This is substantiated by this article[1] which claims we need to track container_memory_working_set_bytes.
-	// According to this stack overflow[2], container_memory_working_set_bytes is "total usage" - "inactive file".
-	// Best as I can tell from the cgroup docs[3], "total usage" is computed from memory.stat by
-	// adding (rss + cache + swap), and "inactive file" is just the inactive_file field.
-	//
-	// [1]: https://faun.pub/how-much-is-too-much-the-linux-oomkiller-and-used-memory-d32186f29c9d
-	// [2]: https://stackoverflow.com/questions/65428558/what-is-the-difference-between-container-memory-working-set-bytes-and-contain
-	// [3]: https://www.kernel.org/doc/Documentation/cgroup-v1/memory.txt
-
-	totalUsage := stats.Rss + stats.Cache + stats.Swap
-	OOMUsage := totalUsage - stats.InactiveFile
-	return memory(OOMUsage), limit
+	return stats.used(), limit
 }
 
 // Read an int64 from a file and convert it to memory.
@@ -334,10 +322,17 @@ func readPerProcess(ctx context.Context) map[int]*ProcessUsage {
 }
 
 type memoryStat struct {
-	Rss          uint64 // rss field
-	Cache        uint64 // cache field
-	Swap         uint64 // swap field
-	InactiveFile uint64 // inactive_file field
+	Rss   uint64 // rss field
+	Swap  uint64 // swap field
+	Shmem uint64 // shmem field
+}
+
+// The used method returns the memory that the kernel can't reclaim just by dropping page cache. File
+// cache is left out because the kernel evicts it before resorting to the OOMKiller, so it says
+// nothing about how close we are to the limit. The exception is shmem (tmpfs and shared memory),
+// which the kernel accounts as cache but can't drop.
+func (s memoryStat) used() memory {
+	return memory(s.Rss + s.Swap + s.Shmem)
 }
 
 func readMemoryStat(fpath string) (memoryStat, error) {
@@ -369,10 +364,8 @@ func parseMemoryStat(content string) (memoryStat, error) {
 			result.Rss = n
 		case "swap":
 			result.Swap = n
-		case "cache":
-			result.Cache = n
-		case "inactive_file":
-			result.InactiveFile = n
+		case "shmem":
+			result.Shmem = n
 		}
 	}
 	return result, nil

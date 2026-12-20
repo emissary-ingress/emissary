@@ -164,7 +164,7 @@ func TestParseMemoryStat(t *testing.T) {
 cache 175247360
 rss 403296256
 rss_huge 65011712
-shmem 0
+shmem 4096
 mapped_file 93401088
 dirty 0
 writeback 0
@@ -201,7 +201,9 @@ total_unevictable 0
 	result, err := parseMemoryStat(contents)
 	assert.NoError(err)
 	assert.Equal(uint64(403296256), result.Rss)
-	assert.Equal(uint64(175247360), result.Cache)
 	assert.Equal(uint64(1), result.Swap)
-	assert.Equal(uint64(222568448), result.InactiveFile)
+	assert.Equal(uint64(4096), result.Shmem)
+
+	// Neither the cache nor the active_file/inactive_file numbers count as used.
+	assert.Equal(memory(403296256+1+4096), result.used())
 }
