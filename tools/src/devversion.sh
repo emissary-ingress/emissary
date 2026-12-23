@@ -58,8 +58,7 @@ main() {
 
     msg 'docker_repo=%q' "$docker_repo"
 
-    # These tunables currently mimic the old
-    # releng/release-wait-for-commit tool's values.
+    # These tunables are arbitrary.
     timeout_secs=600
     backoff_secs=30
 

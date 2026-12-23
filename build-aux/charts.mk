@@ -21,13 +21,6 @@ version-check:
 	fi
 .PHONY: version-check
 
-helm-registry-check:
-	@if [ -z "$(HELM_REGISTRY)" ]; then \
-		echo "HELM_REGISTRY must be set (e.g. HELM_REGISTRY=oci://ghcr.io/emissary-ingress)" >&2 ;\
-		exit 1; \
-	fi
-.PHONY: helm-registry-check
-
 # These are the CRDs that we want to package into Helm templates. Perhaps, later,
 # this should be auto-generated -- but not now, when we want to be sure we have
 # control over exactly what goes in.
@@ -60,14 +53,6 @@ $(CRDS_CHART): version-check $(CHART_DIR)/emissary-crds helmify-crds
 $(EMISSARY_CHART): version-check $(CHART_DIR)/emissary-ingress
 	( cd $(CHART_DIR) && bash $(BUILD_CHART) emissary-ingress $(CHART_VERSION) $(IMAGE_REPO) $(CHART_DIR) )
 	ls -l $(EMISSARY_CHART)
-
-push-chart: version-check helm-registry-check
-	if [ -n "$(HELM_REGISTRY)" ]; then \
-		helm push $(CRDS_CHART) $(HELM_REGISTRY); \
-		helm push $(EMISSARY_CHART) $(HELM_REGISTRY); \
-	else \
-		echo "HELM_REGISTRY not set, not pushing"; \
-	fi
 
 clean:
 	rm -rf $(CHART_DIR)/*.tgz

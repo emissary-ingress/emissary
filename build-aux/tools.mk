@@ -34,7 +34,6 @@ go-mod-tidy/tools/%: $(OSS_HOME)/build-aux/go-version.txt
 #
 tools/copy-ifchanged      = $(tools.bindir)/copy-ifchanged
 tools/devversion          = $(tools.bindir)/devversion
-tools/docker-promote      = $(tools.bindir)/docker-promote
 tools/move-ifchanged      = $(tools.bindir)/move-ifchanged
 tools/tap-driver          = $(tools.bindir)/tap-driver
 tools/write-dockertagfile = $(tools.bindir)/write-dockertagfile
