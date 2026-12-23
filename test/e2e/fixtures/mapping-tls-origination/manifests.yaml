@@ -18,6 +18,11 @@ spec:
           image: (env('KAT_SERVER_IMAGE'))
           imagePullPolicy: IfNotPresent
           command: ["/work/kat-server"]
+          workingDir: /certs
+          volumeMounts:
+            - name: server-cert
+              mountPath: /certs
+              readOnly: true
           env:
             - name: BACKEND
               value: mapping-tls-origination
@@ -25,6 +30,15 @@ spec:
             - containerPort: 8443
               name: https
               protocol: TCP
+      volumes:
+        - name: server-cert
+          secret:
+            secretName: mapping-tls-backend
+            items:
+              - key: tls.crt
+                path: server.crt
+              - key: tls.key
+                path: server.key
 ---
 apiVersion: v1
 kind: Service
@@ -40,11 +54,50 @@ spec:
       protocol: TCP
 ---
 apiVersion: getambassador.io/v3alpha1
+kind: TLSContext
+metadata:
+  name: mapping-tls-trusted
+spec:
+  ambassador_id: [(env('SLOT'))]
+  ca_secret: mapping-tls-ca
+---
+apiVersion: getambassador.io/v3alpha1
+kind: TLSContext
+metadata:
+  name: mapping-tls-wrong-name
+spec:
+  ambassador_id: [(env('SLOT'))]
+  ca_secret: mapping-tls-ca
+  sni: other.example.test
+---
+apiVersion: getambassador.io/v3alpha1
 kind: Mapping
 metadata:
-  name: mapping-tls-origination
+  name: mapping-tls-origination-trusted
 spec:
   ambassador_id: [(env('SLOT'))]
   hostname: "*"
-  prefix: /mapping-tls-origination/
-  service: https://mapping-tls-origination
+  prefix: /mapping-tls-origination/trusted/
+  service: (join('', ['https://mapping-tls-origination.', $namespace]))
+  tls: mapping-tls-trusted
+---
+apiVersion: getambassador.io/v3alpha1
+kind: Mapping
+metadata:
+  name: mapping-tls-origination-wrong-name
+spec:
+  ambassador_id: [(env('SLOT'))]
+  hostname: "*"
+  prefix: /mapping-tls-origination/wrong-name/
+  service: (join('', ['https://mapping-tls-origination.', $namespace]))
+  tls: mapping-tls-wrong-name
+---
+apiVersion: getambassador.io/v3alpha1
+kind: Mapping
+metadata:
+  name: mapping-tls-origination-unknown-ca
+spec:
+  ambassador_id: [(env('SLOT'))]
+  hostname: "*"
+  prefix: /mapping-tls-origination/unknown-ca/
+  service: (join('', ['https://mapping-tls-origination.', $namespace]))

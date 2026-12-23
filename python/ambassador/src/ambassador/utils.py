@@ -914,7 +914,7 @@ class SecretHandler:
 
         # Don't save if it has neither a tls_crt or a user_key or the root_crt
         if tls_crt or user_key or root_crt:
-            for el in [tls_crt, tls_key, user_key]:
+            for el in [tls_crt, tls_key, user_key, root_crt]:
                 if el:
                     h.update(el.encode("utf-8"))
 

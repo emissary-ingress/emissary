@@ -45,6 +45,17 @@ class V3Cluster(Cacheable):
         assert cluster.envoy_name
         assert len(cluster.envoy_name) <= 60
 
+        if cluster.get("upstream_tls_error"):
+            # Preserve the route (including precedence over any catch-all)
+            # but make forwarding impossible until its TLS policy is valid.
+            self.update(
+                name=cluster.envoy_name,
+                type="STATIC",
+                connect_timeout="1s",
+                load_assignment={"cluster_name": cluster.envoy_name, "endpoints": []},
+            )
+            return
+
         cmap_entry = cluster.clustermap_entry()
         if cmap_entry["kind"] == "KubernetesServiceResolver":
             ctype = cluster.type.upper()
@@ -161,19 +172,26 @@ class V3Cluster(Cacheable):
 
         ctx = cluster.get("tls_context", None)
 
-        if ctx is not None:
-            # If this is a null TLS Context (_ambassador_enabled is True), then we at need to specify a
-            # minimal `tls_context` to enable HTTPS origination. This means that we type envoy_ctx just
-            # as a plain ol' dict, because it's a royal pain to try to use a V3TLSContext (which is a
-            # subclass of dict anyway) for this degenerate case.
-            #
-            # XXX That's a silly reason to not do proper typing.
+        peer = cluster.get("upstream_tls_identity")
+        if ctx is not None or peer:
             envoy_ctx: dict
-
-            if ctx.get("_ambassador_enabled", False):
+            if ctx is None or ctx.get("_ambassador_enabled", False):
                 envoy_ctx = {"common_tls_context": {}}
             else:
-                envoy_ctx = V3TLSContext(ctx=ctx, host_rewrite=cluster.get("host_rewrite", None))
+                envoy_ctx = V3TLSContext(ctx=ctx, upstream=True)
+
+            if peer:
+                common = envoy_ctx.setdefault("common_tls_context", {})
+                validation = common.setdefault("validation_context", {})
+                validation["trusted_ca"] = {"filename": cluster.upstream_tls_ca}
+                validation["match_typed_subject_alt_names"] = [
+                    {"san_type": cluster.upstream_tls_san_type, "matcher": {"exact": peer}}
+                ]
+                if cluster.upstream_tls_san_type == "DNS":
+                    envoy_ctx["sni"] = peer
+                else:
+                    # RFC 6066 does not permit an IP literal as a server name.
+                    envoy_ctx.pop("sni", None)
 
             if envoy_ctx:
                 fields["transport_socket"] = {

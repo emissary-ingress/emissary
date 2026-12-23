@@ -47,17 +47,13 @@ class V3TLSContext(Dict):
         "v1.3": "TLSv1_3",
     }
 
-    def __init__(
-        self, ctx: Optional[IRTLSContext] = None, host_rewrite: Optional[str] = None
-    ) -> None:
-        del host_rewrite  # quiesce warning
-
+    def __init__(self, ctx: Optional[IRTLSContext] = None, *, upstream: bool = False) -> None:
         super().__init__()
 
         self.is_fallback = False
 
         if ctx:
-            self.add_context(ctx)
+            self.add_context(ctx, upstream)
 
     def get_common(self) -> EnvoyCommonTLSContext:
         return self.setdefault("common_tls_context", {})
@@ -119,7 +115,7 @@ class V3TLSContext(Dict):
         src: EnvoyCoreSource = {"filename": value}
         validation[key] = src
 
-    def add_context(self, ctx: IRTLSContext) -> None:
+    def add_context(self, ctx: IRTLSContext, upstream: bool) -> None:
         if TYPE_CHECKING:
             # This is needed because otherwise self.__setitem__ confuses things.
             handler: Callable[[str, str], None]  # pragma: no cover
@@ -138,7 +134,6 @@ class V3TLSContext(Dict):
 
         for ctxkey, handler, hkey in [
             ("alpn_protocols", self.update_alpn, "alpn_protocols"),
-            ("cert_required", self.__setitem__, "require_client_certificate"),
             (
                 "min_tls_version",
                 self.update_tls_version,
@@ -149,12 +144,19 @@ class V3TLSContext(Dict):
                 self.update_tls_version,
                 "tls_maximum_protocol_version",
             ),
-            ("sni", self.__setitem__, "sni"),
         ]:
             value = ctx.get(ctxkey, None)
 
             if value is not None:
                 handler(hkey, value)
+
+        # These fields belong to the enclosing upstream or downstream
+        # context, respectively. Neither is valid in the opposite direction.
+        if upstream:
+            if ctx.get("sni"):
+                self["sni"] = ctx.sni
+        elif ctx.get("cert_required") is not None:
+            self["require_client_certificate"] = ctx.cert_required
 
         # This is a separate loop because self.update_tls_cipher is not the same type
         # as the other updaters: it takes a list of strings for the value, not a single
