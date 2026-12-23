@@ -46,7 +46,6 @@ runtime = [
     "gunicorn==26.2.0",
     "jsonpatch==1.42",
     "expiringdict==1.2.2",
-    "orjson==3.13.0",
     "pyyaml==6.0.3",
     "durationpy==0.11",
     "semantic-version==2.10.0",
@@ -70,7 +69,6 @@ dev = [
     "pytest-rerunfailures>=16.7",
     "towncrier>=25.8",
     # Type Stubs (flexible for latest improvements)
-    "types-orjson>=3",
     "types-pyyaml>=6",
     "types-protobuf>=7",
     "types-requests>=2",

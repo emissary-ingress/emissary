@@ -206,7 +206,6 @@ libraries:
     itsdangerous        2.2.0       3-clause BSD license
     jsonpatch           1.42        3-clause BSD license
     jsonpointer         3.8         3-clause BSD license
-    orjson              3.13.0      Apache License 2.0, MIT license, Mozilla Public License 2.0
     pip                 26.3        MIT license
     prometheus_client   0.26.0      2-clause BSD license, Apache License 2.0
     python-json-logger  4.2.0       2-clause BSD license

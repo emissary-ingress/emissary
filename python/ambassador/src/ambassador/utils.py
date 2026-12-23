@@ -15,8 +15,10 @@
 # limitations under the License
 
 import binascii
+import datetime
 import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -24,11 +26,9 @@ import socket
 import tempfile
 import threading
 import time
-from builtins import bytes
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, TextIO, Union
 from urllib.parse import urlparse
 
-import orjson
 import requests
 import yaml
 from prometheus_client import Gauge
@@ -85,20 +85,32 @@ def dump_yaml(obj: Any, **kwargs) -> str:
 
 
 def parse_json(serialization: str) -> Any:
-    return orjson.loads(serialization)
+    return json.loads(serialization)
 
 
 def dump_json(obj: Any, pretty=False) -> str:
-    # There's a nicer way to do this in python, I'm sure.
-    if pretty:
-        return bytes.decode(
-            orjson.dumps(
-                obj,
-                option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SORT_KEYS | orjson.OPT_INDENT_2,
-            )
+    layout: Dict[str, Any] = (
+        {"sort_keys": True, "indent": 2} if pretty else {"separators": (",", ":")}
+    )
+
+    try:
+        return json.dumps(obj, ensure_ascii=False, allow_nan=False, default=_json_default, **layout)
+    except (TypeError, ValueError):
+        # Configuration loaded from YAML files can mix key types, which cannot be
+        # sorted, and can contain NaN or Infinity, which JSON cannot represent. A
+        # round trip turns every key into a string and those values into null.
+        normalized = json.loads(
+            json.dumps(obj, default=_json_default), parse_constant=lambda _: None
         )
-    else:
-        return bytes.decode(orjson.dumps(obj, option=orjson.OPT_NON_STR_KEYS))
+        return json.dumps(normalized, ensure_ascii=False, allow_nan=False, **layout)
+
+
+def _json_default(obj: Any) -> str:
+    # YAML turns unquoted dates and timestamps into these types.
+    if isinstance(obj, datetime.date):
+        return obj.isoformat()
+
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
 def _load_url_contents(

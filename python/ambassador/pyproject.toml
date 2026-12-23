@@ -2,7 +2,6 @@
 name = "ambassador"
 version = "4.0.0-dev"
 dependencies = [
-    "orjson",
     "pyyaml",
     "requests",
     "durationpy",
