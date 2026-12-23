@@ -511,7 +511,6 @@ python3 -m venv venv
 cd ambassador
 # Update pip and install dependencies
 pip install --upgrade pip
-pip install orjson    # see below
 pip install -r builder/requirements.txt
 # Created an editable installation of ambassador:
 pip install -e python/
@@ -520,9 +519,6 @@ which diagd
 # If you're doing this in Datawire's apro.git, then:
 cd ..
 ```
-
-(Note: it shouldn't be necessary to install `orjson` by hand. The fact that it is
-at the moment is an artifact of the way Ambassador builds currently happen.)
 
 #### Changing the ambassador root
 
@@ -765,8 +761,6 @@ upgrade everything else, then
     for those you want to pin.
  2. Delete `python/requirements.in` (if it exists).
  3. Run `make generate`.
-
-> **Note**: If you are updating orjson you will need to also update `docker/base-python/Dockerfile` before running `make generate` for the new version. orjson uses rust bindings and the default wheels on PyPI rely on glibc. Because our base python image is Alpine based, it is built from scratch using rustc to build a musl compatable version.
 
  > :warning: You may run into an error when running `make generate` where it can't detect the licenses for new or upgraded dependencies, which is needed so that so that we can properly generate DEPENDENCIES.md and DEPENDENCY_LICENSES.md. If that is the case, you may also have to update `build-aux/tools/src/py-mkopensource/main.go:parseLicenses` for any license changes then run `make generate` again.
 

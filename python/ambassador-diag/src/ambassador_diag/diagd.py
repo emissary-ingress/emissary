@@ -1059,9 +1059,7 @@ def show_overview(reqid=None):
             # keys. This avoids leaking secrets and generally makes the
             # snapshot a lot smaller without losing information that the Admin
             # UI cares about. We do this below by setting the object_hook
-            # parameter of the json.loads(...) call. We have to use python's
-            # json library instead of orjson, because orjson does not support
-            # the object_hook feature.
+            # parameter of the json.loads(...) call.
 
             # Get the previous full representation
             cached_tvars_json = tvars_cache.get(patch_client, dict())
