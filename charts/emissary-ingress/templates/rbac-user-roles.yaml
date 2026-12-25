@@ -1,0 +1,71 @@
+{{- if .Values.rbac.create -}}
+---
+######################################################################
+# Aggregated roles for Kubernetes' built-in user-facing ClusterRoles #
+######################################################################
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "ambassador.rbacName" . }}-edit
+  labels:
+    app.kubernetes.io/name: {{ include "ambassador.name" . }}
+    {{- include "ambassador.labels" . | nindent 4 }}
+    product: aes
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+rules:
+  - apiGroups: ["getambassador.io"]
+    resources:
+      - authservices
+      - consulresolvers
+      - devportals
+      - hosts
+      - kubernetesendpointresolvers
+      - kubernetesserviceresolvers
+      - listeners
+      - logservices
+      - mappings
+      - modules
+      - ratelimitservices
+      - tcpmappings
+      - tlscontexts
+      - tracingservices
+    verbs: ["create", "delete", "deletecollection", "patch", "update"]
+  - apiGroups: ["getambassador.io"]
+    resources:
+      - hosts/status
+      - listeners/status
+      - mappings/status
+    verbs: ["update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "ambassador.rbacName" . }}-view
+  labels:
+    app.kubernetes.io/name: {{ include "ambassador.name" . }}
+    {{- include "ambassador.labels" . | nindent 4 }}
+    product: aes
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+    rbac.authorization.k8s.io/aggregate-to-cluster-reader: "true"
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+rules:
+  - apiGroups: ["getambassador.io"]
+    resources:
+      - authservices
+      - consulresolvers
+      - devportals
+      - hosts
+      - kubernetesendpointresolvers
+      - kubernetesserviceresolvers
+      - listeners
+      - logservices
+      - mappings
+      - modules
+      - ratelimitservices
+      - tcpmappings
+      - tlscontexts
+      - tracingservices
+    verbs: ["get", "list", "watch"]
+{{- end -}}
