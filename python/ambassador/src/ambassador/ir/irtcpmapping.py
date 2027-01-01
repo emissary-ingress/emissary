@@ -24,6 +24,7 @@ class IRTCPMapping(IRBaseMapping):
         "host": True,
         "idle_timeout_ms": True,
         "metadata_labels": True,
+        "__original_name": True,
         "port": True,
         "service": True,
         "tls": True,

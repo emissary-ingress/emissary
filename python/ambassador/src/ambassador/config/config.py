@@ -527,6 +527,8 @@ class Config:
                 # namespaces. Our current data structure to store resources is a flat string. Till we move to
                 # identifying resources with both, name and namespace, we change names of any subsequent resources with
                 # the same name here.
+                if storage_name in ("mappings", "tcpmappings"):
+                    resource["__original_name"] = resource.name
                 resource.name = f"{resource.name}.{resource.namespace}"
 
         if allow_log:
