@@ -132,6 +132,16 @@ class Config:
         if self.statsd["enabled"]:
             self.statsd["interval"] = os.environ.get("STATSD_FLUSH_INTERVAL", "1")
 
+            statsd_port = os.environ.get("STATSD_PORT", "8125")
+            try:
+                port = int(statsd_port)
+                if not 1 <= port <= 65535:
+                    raise ValueError
+            except ValueError:
+                self.logger.warning("Invalid STATSD_PORT %r; using port 8125", statsd_port)
+                port = 8125
+            self.statsd["port"] = port
+
             statsd_host = os.environ.get("STATSD_HOST", "statsd-sink")
             try:
                 resolved_ip = socket.gethostbyname(statsd_host)
